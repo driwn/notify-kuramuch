@@ -5,6 +5,8 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "Kotik";
+pub const LOG: &str = "kotik.log";
+/// A longer log loses its older half.
 const LOG_LIMIT: u64 = 256 * 1024;
 
 /// A program or a site watched through its notifications.
@@ -140,12 +142,20 @@ fn print(s: &Settings) -> Option<String> {
     Some(out)
 }
 
-fn read(name: &str) -> Option<String> {
-    fs::read_to_string(folder()?.join(name)).ok()
+pub fn path(name: &str) -> Option<PathBuf> {
+    folder().map(|d| d.join(name))
+}
+
+pub fn read(name: &str) -> Option<String> {
+    fs::read(path(name)?).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+pub fn remove(name: &str) {
+    let _ = path(name).map(fs::remove_file);
 }
 
 /// Writes next to the file and swaps, so that a power cut does not leave half a file.
-fn write(name: &str, text: &str) {
+pub fn write(name: &str, text: &str) {
     let Some(dir) = folder() else { return };
     let fresh = dir.join(format!("{name}.new"));
     if let Err(e) = fs::write(&fresh, text).and_then(|_| fs::rename(&fresh, dir.join(name))) {
@@ -185,11 +195,18 @@ pub fn save_dismissed(text: &str) {
     write("dismissed.txt", text);
 }
 
+fn newer_half(log: &str) -> &str {
+    let middle = log.len() / 2;
+    log.char_indices().find(|(i, c)| *i >= middle && *c == '\n').map_or("", |(i, _)| &log[i + 1..])
+}
+
 /// Problems only. Names and texts of customers are never written here.
 pub fn log(line: &str) {
-    let Some(path) = folder().map(|d| d.join("kotik.log")) else { return };
+    // Tests must not write into the log of a real cat on the same computer.
+    let Some(path) = path(LOG).filter(|_| !cfg!(test)) else { return };
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT) {
-        let _ = fs::remove_file(&path);
+        let old = read(LOG).unwrap_or_default();
+        let _ = fs::write(&path, newer_half(&old));
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {line}", unix_now());
@@ -234,6 +251,12 @@ mod tests {
         for s in [full, Settings::default()] {
             assert_eq!(parse(&print(&s).unwrap()), s);
         }
+    }
+
+    #[test]
+    fn a_long_log_keeps_its_end() {
+        assert_eq!(newer_half("один\nдва\nтри\nчетыре\n"), "четыре\n");
+        assert_eq!(newer_half("no line ends"), "");
     }
 
     #[test]

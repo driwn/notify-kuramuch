@@ -3,7 +3,9 @@
 
 mod browser;
 mod canvas;
+mod clipboard;
 mod community;
+mod crash;
 mod http;
 mod inbox;
 mod layout;
@@ -14,6 +16,7 @@ mod pages;
 mod paint;
 mod registry;
 mod render;
+mod report;
 mod secrets;
 mod settings;
 mod stage;
@@ -54,6 +57,7 @@ const WM_EVENT: u32 = WM_APP + 1;
 const WM_HELLO: u32 = WM_APP + 5;
 const DRAG_FROM: i32 = 4;
 const HAPPY: Duration = Duration::from_secs(4);
+const ANSWER: Duration = Duration::from_secs(20);
 /// Without smooth motion everything arrives in one step.
 const STEP: f32 = 5.0;
 
@@ -62,6 +66,13 @@ struct Press {
     cursor: (i32, i32),
     corner: (i32, i32),
     moved: bool,
+}
+
+/// What has to be done after a click, once the app is no longer borrowed.
+enum Click {
+    /// Open a page or a program, in this browser if it must be a certain one.
+    Open(String, Option<&'static Browser>),
+    CopyReport,
 }
 
 /// What the setup window wants to know.
@@ -90,6 +101,10 @@ struct App {
     events: Receiver<(u32, Source, Event)>,
     dismissed: String,
     happy_until: Option<Instant>,
+    /// There was a crash and the report is not copied yet.
+    crashed: bool,
+    /// The answer to copying the report, and until when it is shown.
+    answer: Option<(&'static str, Instant)>,
     last_tick: Instant,
     last_full: Option<Instant>,
     last_second: Instant,
@@ -198,10 +213,24 @@ impl App {
         }
     }
 
+    /// Something cannot be seen. A crash that is over does not count.
+    fn is_blind(&self) -> bool {
+        self.notes.iter().any(Option::is_some)
+    }
+
     fn note(&self) -> Option<String> {
+        if let Some((answer, _)) = self.answer {
+            return Some(answer.into());
+        }
         let mut lines: Vec<String> =
             self.notes.iter().flatten().map(|n| n.chars().take(1).flat_map(char::to_uppercase).chain(n.chars().skip(1)).collect()).collect();
-        if lines.len() > 2 {
+        if self.crashed {
+            lines.truncate(1);
+            if lines.is_empty() {
+                lines.push(report::CRASHED.into());
+            }
+            lines.push(report::CLICK.into());
+        } else if lines.len() > 2 {
             let others = lines.len() - 1;
             lines.truncate(1);
             lines.push(format!("И ещё не вижу: {others}. Подробности в настройках"));
@@ -225,7 +254,7 @@ impl App {
         }
         let note = self.note();
         let happy = self.happy_until.is_some_and(|t| now < t);
-        let pose = self.inbox.pose(now, note.is_some(), happy);
+        let pose = self.inbox.pose(now, self.is_blind(), happy);
         let dt = if self.settings.smooth { dt.min(0.1) } else { STEP };
         self.stage.advance(dt, &self.inbox.cards, note.as_deref(), pose);
 
@@ -251,8 +280,11 @@ impl App {
 
     fn every_second(&mut self, now: Instant) {
         self.ring();
+        // The report may also have been copied in the setup window.
+        self.crashed = self.crashed && crash::unseen();
+        self.answer.take_if(|(_, until)| now >= *until);
         let note = self.note();
-        let pose = self.inbox.pose(now, note.is_some(), false);
+        let pose = self.inbox.pose(now, self.is_blind(), false);
         self.tray.show(pose, self.inbox.cards.len(), note.as_deref());
         // Other topmost windows may have covered the cat.
         let _ = unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
@@ -288,7 +320,7 @@ impl App {
     fn hit(&self, lp: LPARAM) -> Hit {
         let x = (lp.0 & 0xFFFF) as i16 as f32 / self.painter.scale;
         let y = (lp.0 >> 16 & 0xFFFF) as i16 as f32 / self.painter.scale;
-        layout::layout(self.inbox.cards.len(), self.notes.iter().any(Option::is_some)).hit(x, y)
+        layout::layout(self.inbox.cards.len(), self.note().is_some()).hit(x, y)
     }
 
     fn press(&mut self, lp: LPARAM) {
@@ -315,8 +347,7 @@ impl App {
         }
     }
 
-    /// Returns the page or the program to open, and the browser if it must be a certain one.
-    fn release(&mut self, lp: LPARAM) -> Option<(String, Option<&'static Browser>)> {
+    fn release(&mut self, lp: LPARAM) -> Option<Click> {
         let p = self.press.take()?;
         if p.moved {
             self.settings.corner = Some(self.corner);
@@ -327,6 +358,7 @@ impl App {
             hit if hit != p.hit => return None,
             Hit::Close(i) => (i, false),
             Hit::Card(i) => (i, true),
+            Hit::Note => return (self.crashed && self.answer.is_none()).then_some(Click::CopyReport),
             _ => return None,
         };
         let card = self.inbox.cards.get(index)?;
@@ -346,7 +378,7 @@ impl App {
             Source::Max if !s.max_browser.is_empty() => Some(browser::by_id(&s.max_browser)),
             _ => None,
         };
-        (open && !url.is_empty()).then_some((url, browser))
+        (open && !url.is_empty()).then_some(Click::Open(url, browser))
     }
 
     fn apply(&mut self, new: Settings) {
@@ -401,6 +433,12 @@ fn open_settings(hwnd: HWND, help: bool) {
     }
 }
 
+fn copy_report(hwnd: HWND) {
+    let Some((s, notes)) = with_app(|a| (a.settings.clone(), a.notes.clone())) else { return };
+    let done = report::copy(hwnd, &s, Some(&notes));
+    with_app(|a| a.answer = Some((if done { report::COPIED } else { "Не получилось скопировать. Попробуйте ещё раз." }, Instant::now() + ANSWER)));
+}
+
 /// The icon built into the exe.
 fn app_icon() -> HICON {
     const NUMBER: usize = 1; // set in build.rs
@@ -416,6 +454,7 @@ fn menu(hwnd: HWND) -> Result<()> {
     const EXIT: usize = 5;
     const HELP: usize = 6;
     const HOME: usize = 7;
+    const REPORT: usize = 8;
     let (sound, smooth) = with_app(|a| (a.settings.sound, a.settings.smooth)).unwrap_or((true, true));
     let auto = settings::autostart();
     let mark = |on| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -426,6 +465,7 @@ fn menu(hwnd: HWND) -> Result<()> {
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(m, MF_STRING, SETTINGS, w!("Настройки…"))?;
         AppendMenuW(m, MF_STRING, HELP, w!("Помощь"))?;
+        AppendMenuW(m, MF_STRING, REPORT, w!("Скопировать отчёт об ошибке"))?;
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(m, MF_STRING, HOME, w!("Вернуть кота в угол экрана"))?;
         AppendMenuW(m, mark(sound), SOUND, w!("Звук"))?;
@@ -441,6 +481,7 @@ fn menu(hwnd: HWND) -> Result<()> {
     match chosen {
         SETTINGS => open_settings(hwnd, false),
         HELP => open_settings(hwnd, true),
+        REPORT => copy_report(hwnd),
         SOUND | SMOOTH => {
             with_app(|a| {
                 let flag = if chosen == SOUND { &mut a.settings.sound } else { &mut a.settings.smooth };
@@ -498,12 +539,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             with_app(App::drag);
         }
         WM_LBUTTONUP => {
-            let page = with_app(|a| a.release(lp)).flatten();
+            let click = with_app(|a| a.release(lp)).flatten();
             unsafe {
                 let _ = ReleaseCapture();
-                match page {
-                    Some((url, Some(browser))) => browser.open(&url),
-                    Some((url, None)) => {
+                match click {
+                    Some(Click::CopyReport) => copy_report(hwnd),
+                    Some(Click::Open(url, Some(browser))) => browser.open(&url),
+                    Some(Click::Open(url, None)) => {
                         ShellExecuteW(hwnd, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                     }
                     None => {}
@@ -518,6 +560,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_DISPLAYCHANGE => {
             with_app(|a| a.place(a.corner));
         }
+        WM_ENDSESSION if wp.0 != 0 => log("Windows is closing"),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         _ => {
             with_app(|a| {
@@ -542,6 +585,7 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
+        crash::start();
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
@@ -577,6 +621,8 @@ fn run() -> Result<()> {
             events,
             dismissed: settings::load_dismissed(),
             happy_until: None,
+            crashed: crash::unseen(),
+            answer: None,
             last_tick: now,
             last_full: None,
             last_second: now,
@@ -604,14 +650,18 @@ fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
     }
+    log("exit");
     Ok(())
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", String::as_str);
     let ok = |done: bool| if done { Ok(()) } else { Err(Error::from(E_FAIL)) };
+    if arg(0) == "--guard" {
+        return crash::guard(arg(1).parse().unwrap_or(0));
+    }
+    crash::listen();
     let result = match arg(0) {
         // Run with administrator rights by the settings window.
         "--allow-vk" => ok(browser::by_id(arg(1)).allow_only(Site::Vk)),
@@ -623,7 +673,10 @@ fn main() {
         "--render-fury" => render::fury(arg(1), arg(2).parse().unwrap_or(1.0)),
         "--render-icon" => render::icon(arg(1)),
         "--render-setup" => render::setup(arg(1), arg(2).parse().unwrap_or(1.0)),
-        _ => run(),
+        _ => run().inspect_err(|e| {
+            log(&format!("not started: {e}"));
+            report::offer("Я не смог запуститься.");
+        }),
     };
     if let Err(e) = result {
         log(&format!("stopped: {e}"));

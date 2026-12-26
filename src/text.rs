@@ -1,6 +1,11 @@
 //! Dates and mail header decoding.
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+use windows::Win32::{
+    Foundation::{FILETIME, SYSTEMTIME},
+    Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS},
+    Storage::FileSystem::FileTimeToLocalFileTime,
+    System::Time::FileTimeToSystemTime,
+};
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -12,6 +17,15 @@ pub fn unix_now() -> i64 {
 pub fn instant_of(unix: i64) -> Instant {
     let now = Instant::now();
     now.checked_sub(Duration::from_secs((unix_now() - unix).max(0) as u64)).unwrap_or(now)
+}
+
+/// "26.12.2026 19:45:57" by the clock of this computer.
+pub fn local_time(unix: i64) -> String {
+    let steps = (unix + 11_644_473_600) as u64 * 10_000_000;
+    let utc = FILETIME { dwLowDateTime: steps as u32, dwHighDateTime: (steps >> 32) as u32 };
+    let (mut local, mut t) = (FILETIME::default(), SYSTEMTIME::default());
+    let _ = unsafe { FileTimeToLocalFileTime(&utc, &mut local).and_then(|_| FileTimeToSystemTime(&local, &mut t)) };
+    format!("{:02}.{:02}.{} {:02}:{:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond)
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's algorithm).

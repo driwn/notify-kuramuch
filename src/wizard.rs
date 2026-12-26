@@ -2,11 +2,12 @@
 use crate::{
     browser::{self, enable_in_windows, Browser, Site},
     canvas::Canvas,
-    community,
+    clipboard, community,
     inbox::{Pose, Source},
     layout::Rect,
     mail,
     pages::{self, Act, Face, Field, Fonts, Item, Link, Page, Touch, View},
+    report,
     settings::{self, Settings, Watched},
     stage::Stage,
     telegram,
@@ -24,7 +25,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{DataExchange::*, Memory::*, Threading::*},
+        System::Threading::*,
         UI::{Controls::*, HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -109,6 +110,7 @@ pub fn caught(source: Source, at: Instant) {
         w.testing.take_if(|(s, start, _)| *s == source && at + Duration::from_secs(2) >= *start).is_some()
     });
     if tested == Some(true) {
+        settings::log(&format!("test of {source:?}: passed"));
         say("Поймал! Теперь я вижу эти сообщения. Нажмите «Дальше».", Pose::Happy);
         rebuild();
     }
@@ -250,6 +252,7 @@ impl Wizard {
         }
         let (source, _, told) = self.testing.as_mut().filter(|(_, start, told)| !*told && now.saturating_duration_since(*start) > PATIENCE)?;
         *told = true;
+        settings::log(&format!("test of {source:?}: nothing came"));
         Some(match source {
             Source::Telegram => "Пока ничего. В Telegram точно включено «Использовать уведомления Windows»? Сообщение нужно из личного чата.",
             Source::Max if self.s.max_browser.is_empty() => {
@@ -443,6 +446,9 @@ fn apply(change: impl FnOnce(&mut Settings)) {
 
 fn finish(outcome: Outcome) {
     with(|w| w.busy = false);
+    if !outcome.good {
+        settings::log(&format!("setup: {}", outcome.speech));
+    }
     if let Some(change) = outcome.change {
         apply(change);
     }
@@ -528,24 +534,6 @@ fn address(link: Link, group: &str) -> String {
     }
 }
 
-/// Puts a text on the clipboard. After that the memory belongs to Windows.
-fn copy_text(owner: HWND, text: &str) -> Result<()> {
-    const UNICODE: u32 = 13;
-    let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    unsafe {
-        OpenClipboard(owner)?;
-        let done = EmptyClipboard().and_then(|_| GlobalAlloc(GMEM_MOVEABLE, size_of_val(&data[..]))).and_then(|memory| {
-            let to = GlobalLock(memory) as *mut u16;
-            if !to.is_null() {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
-                let _ = GlobalUnlock(memory);
-            }
-            SetClipboardData(UNICODE, HANDLE(memory.0)).map(|_| ())
-        });
-        done.and(CloseClipboard())
-    }
-}
-
 /// Runs this program again as administrator with one argument. False when refused or failed.
 fn elevated(arguments: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -597,7 +585,7 @@ fn act(act: Act) {
             }
             say("Открыл. Сделайте там, что написано в этом пункте, и вернитесь ко мне.", Pose::Awake);
         }
-        Act::Copy(link) => match copy_text(window().unwrap_or_default(), &address(link, &typed(Field::Group))) {
+        Act::Copy(link) => match clipboard::copy(window().unwrap_or_default(), &address(link, &typed(Field::Group))) {
             Ok(()) => say("Ссылка скопирована. Вставьте её в адресную строку браузера: Ctrl и V одновременно, потом Enter.", Pose::Awake),
             Err(_) => say("Не получилось скопировать. Попробуйте ещё раз.", Pose::Blind),
         },
@@ -736,6 +724,14 @@ fn act(act: Act) {
         Act::Smooth => {
             apply(|s| s.smooth = !s.smooth);
             rebuild();
+        }
+        Act::CopyReport => {
+            let notes = with(|w| w.notes.clone());
+            if report::copy(window().unwrap_or_default(), &s, notes.as_ref()) {
+                say(report::COPIED, Pose::Happy);
+            } else {
+                say("Не получилось скопировать. Попробуйте ещё раз.", Pose::Blind);
+            }
         }
         Act::Close => close(),
     }
@@ -990,6 +986,9 @@ mod tests {
         go(Page::Community);
         act(Act::Paste(Field::Group));
         assert_eq!(with(|w| w.field(Field::Group)).unwrap(), "https://vk.com/kopicentr?act=tokens");
+        go(Page::HelpTrouble);
+        act(Act::CopyReport);
+        assert_eq!(speech(), report::COPIED);
         close();
     }
 

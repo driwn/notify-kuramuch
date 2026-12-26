@@ -1,6 +1,6 @@
 //! Puts the icon, the manifest and the version into the exe. The toolchain has no resource compiler, so the
 //! resource section is written here by hand, as an object file for the linker.
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
 
 const LANGUAGE: u32 = 1033;
 const NAME: &str = "Мистер Курамыч";
@@ -141,10 +141,22 @@ fn object((raw, fixes): (Vec<u8>, Vec<u32>)) -> Vec<u8> {
     o
 }
 
+/// The commit, with "+" when something in the code differs from it. Locks are off, or asking would
+/// itself touch .git/index and make every build start over.
+fn commit() -> String {
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("--no-optional-locks").args(args).output().ok().filter(|o| o.status.success())?;
+        String::from_utf8(out.stdout).ok()
+    };
+    let changed = git(&["status", "--porcelain", "--", "src", "build.rs", "Cargo.toml", "Cargo.lock", "assets"]).is_none_or(|s| !s.is_empty());
+    git(&["rev-parse", "--short", "HEAD"]).map_or("?".into(), |id| format!("{}{}", id.trim(), if changed { "+" } else { "" }))
+}
+
 fn main() {
-    for file in ["build.rs", "assets/kuramych.ico", "assets/kuramych.manifest"] {
+    for file in ["build.rs", "assets/kuramych.ico", "assets/kuramych.manifest", "src", "Cargo.toml", "Cargo.lock", ".git/HEAD", ".git/index"] {
         println!("cargo:rerun-if-changed={file}");
     }
+    println!("cargo:rustc-env=KURAMYCH_BUILD={}", commit());
     let mut all = icons(&fs::read("assets/kuramych.ico").expect("icon"));
     all.push((16, 1, version()));
     all.push((24, 1, fs::read("assets/kuramych.manifest").expect("manifest")));

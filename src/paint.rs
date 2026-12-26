@@ -581,6 +581,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notes_about_a_crash_fit() {
+        use crate::report::{CLICK, COPIED, CRASHED};
+        let p = Painter::new(1.0).unwrap();
+        let place = layout(0, true).note.unwrap();
+        for note in [format!("{CRASHED}\n{CLICK}"), format!("Chrome закрыт, сообщения VK не вижу\n{CLICK}"), COPIED.into()] {
+            let (w, h) = p.measure(&note, &p.small, place.w - 28.0).unwrap();
+            assert!(w <= place.w - 28.0 && h <= place.h, "{note}: {w} x {h}");
+        }
+    }
+
     /// Paints frames as the program does: mostly the cat alone, everything now and then.
     fn leak(name: &str, cards: bool, pose: Pose, note: Option<&str>, full_every: u32, times: u32) {
         let p = Painter::new(1.0).unwrap();

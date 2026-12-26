@@ -28,6 +28,7 @@ impl Rect {
 pub enum Hit {
     Close(usize),
     Card(usize),
+    Note,
     Cat,
     Nothing,
 }
@@ -69,6 +70,9 @@ impl Layout {
             if c.has(x, y) {
                 return Hit::Card(i);
             }
+        }
+        if self.note.is_some_and(|n| n.has(x, y)) {
+            return Hit::Note;
         }
         // Clicks reach the window only where something is drawn, and on the floor that is the cat.
         if FLOOR.has(x, y) {
@@ -112,6 +116,8 @@ mod tests {
         assert_eq!(l.hit(WIDTH - 60.0, HEIGHT - 40.0), Hit::Cat);
         assert_eq!(l.hit(10.0, HEIGHT - 40.0), Hit::Cat, "he may be running there");
         assert_eq!(l.hit(10.0, c.y - 3.0), Hit::Nothing);
+        assert_eq!(l.hit(100.0, HEIGHT - CAT_H - 20.0), Hit::Note);
+        assert_eq!(layout(0, false).hit(100.0, HEIGHT - CAT_H - 20.0), Hit::Nothing);
     }
 
     #[test]

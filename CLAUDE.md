@@ -18,6 +18,7 @@ kuramych.exe --render-fury out.bmp [scale]     # the run with fire
 kuramych.exe --render-setup folder [scale]     # every page of the setup window
 kuramych.exe --render-icon assets/kuramych.ico # the icon, from the cat's face
 powershell -File docs/pictures.ps1             # redraws docs/img for the README
+python tools/where.py EXE 1A2B 3C4D             # function names for the addresses in an error report
 ```
 
 Look at the pictures after any change in `paint.rs`, `stage.rs` or `pages.rs`. The leak tests measure the whole process: run several at once only as separate processes.
@@ -45,10 +46,16 @@ Claude's commands run in Windows session 0: no visible windows, no toasts, no sc
 | `browser.rs` | browser policies: notifications from VK or MAX only, and undo |
 | `settings.rs`, `secrets.rs`, `registry.rs` | `%APPDATA%\Kotik`, DPAPI, registry |
 | `http.rs`, `text.rs` | HTTPS POST; dates and mail headers |
+| `crash.rs` | writes down why the program crashed, starts it again (`--guard`) |
+| `report.rs`, `clipboard.rs` | the error report an employee copies and sends |
 | `render.rs`, `leak.rs` | pictures for developers; test helper |
 | `build.rs`, `assets/` | puts the icon, manifest and version into the exe |
 
 A source thread sends `Event::Card` (notifications: one new card) or `Event::Snapshot` (community, mail, Telegram bot: everything that waits; what is missing has been answered). `Card::by_hand` marks cards whose answer cannot be seen: they leave on click. Never send a snapshot after a failure, or waiting customers would vanish. Threads end when the window drops their sender; events of old threads are ignored by the generation number of their source. New settings restart only the sources they change.
+
+The cat starts a second process of the same exe, `--guard <pid>`, which only waits for its end (about 1.4 MB private, 0.1 MB in RAM). An exit code of 0xC… is a crash: the guard adds it to `crashes.txt` and starts the cat again, up to three crashes in ten minutes. The reason itself is written to `crash.txt` by the dying process, from a vectored handler or the panic hook.
+
+To read a report: check out the commit in its first line ("+" means there were uncommitted changes), build with symbols as `tools/where.py` says, and give it the numbers after `kuramych+`.
 
 ## Facts that cost time to find
 
@@ -70,7 +77,8 @@ A source thread sends `Event::Card` (notifications: one new card) or `Event::Sna
 - Memory and CPU matter more than features: the PCs are weak. Measure after changes in drawing or polling.
 - A false "answered" is the worst bug: the customer is lost silently. When in doubt, keep the card.
 - The mailbox is read-only: `EXAMINE` and `BODY.PEEK` only. A test guards it.
-- Names and texts of customers, passwords and keys never go to the log. Secrets are stored only through `secrets.rs`.
+- Commit before the release build that goes to the owner, or the report will not name the exact code.
+- Names and texts of customers, passwords and keys never go to the log or the error report. Secrets are stored only through `secrets.rs`.
 - A refusal (wrong password, wrong key) is `Fail::slow`: retrying often may lock the account.
 - `restore` in `browser.rs` must keep undoing what `allow` does. Tests use a throwaway key under HKCU, never the real policies.
 - Do not borrow the app (`with_app`) around a menu, a message box or anything with its own message loop.

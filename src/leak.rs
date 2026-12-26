@@ -1,13 +1,5 @@
 //! Test helper: repeats an action and reports how much private memory it leaves behind.
-use std::mem::size_of;
-use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
-
-fn private_bytes() -> i64 {
-    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size) }.unwrap();
-    c.PrivateUsage as i64
-}
+use crate::report::private_bytes;
 
 const ROUNDS: usize = 30;
 

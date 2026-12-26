@@ -4,6 +4,7 @@ use crate::{
     inbox::{Card, Key, Pose, Source},
     layout::{Rect, CAT, FLOOR, HEIGHT, WIDTH},
     paint::Painter,
+    report,
     stage::Stage,
 };
 use std::time::{Duration, Instant};
@@ -79,6 +80,7 @@ pub fn scenes(path: &str, scale: f32) -> Result<()> {
     let cards = samples(now);
     let blind = Some("Chrome закрыт, личку VK не вижу");
     let both = Some("Chrome закрыт, личку VK не вижу\nПочта не приняла адрес или пароль");
+    let crashed = format!("{}\n{}", report::CRASHED, report::CLICK);
     let list = [
         (0, Pose::Sleep, None),
         (2, Pose::Awake, None),
@@ -86,6 +88,7 @@ pub fn scenes(path: &str, scale: f32) -> Result<()> {
         (6, Pose::Angry, both),
         (0, Pose::Blind, blind),
         (0, Pose::Happy, None),
+        (0, Pose::Sleep, Some(crashed.as_str())),
     ];
     let p = Painter::new(scale)?;
     let step = p.size.0 as usize + 16;

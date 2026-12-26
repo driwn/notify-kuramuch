@@ -2,10 +2,16 @@
 //! seen where the messenger gives them to nobody else: VK in the browser, Telegram, MAX.
 use crate::{
     inbox::{Card, Key, Source},
+    settings::log,
     text::instant_of,
     worker::{wait, Dismiss, Event},
 };
-use std::{collections::HashSet, mem::size_of, sync::mpsc::Receiver, time::Duration};
+use std::{
+    collections::HashSet,
+    mem::size_of,
+    sync::{mpsc::Receiver, Mutex},
+    time::Duration,
+};
 use windows::{
     core::{h, Result, PWSTR},
     Win32::{
@@ -74,9 +80,15 @@ fn session(origin: &Origin, orders: &Receiver<Dismiss>, emit: &impl Fn(Event), s
             let Ok(n) = list.GetAt(i) else { continue };
             let Ok(id) = n.Id() else { continue };
             present.insert(id);
-            if !seen.contains(&id) && origin.owns(&app_name(&n)) {
-                if let Ok(card) = read(origin, &n, id) {
-                    emit(Event::Card(card));
+            if seen.contains(&id) {
+                continue;
+            }
+            let app = app_name(&n);
+            introduce(&app);
+            if origin.owns(&app) {
+                match read(origin, &n, id) {
+                    Ok(card) => emit(Event::Card(card)),
+                    Err(e) => log(&format!("a notification from {app} could not be read: {:08X}", e.code().0)),
                 }
             }
         }
@@ -96,6 +108,17 @@ fn session(origin: &Origin, orders: &Receiver<Dismiss>, emit: &impl Fn(Event), s
         }
     }
     Ok(true)
+}
+
+/// Every program is named in the log once: if a messenger comes under an unexpected name, the
+/// report shows it.
+fn introduce(app: &str) {
+    static MET: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let Ok(mut met) = MET.lock() else { return };
+    if met.len() < 50 && !met.iter().any(|m| m == app) {
+        met.push(app.to_owned());
+        log(&format!("notifications come from: {app}"));
+    }
 }
 
 fn app_name(n: &UserNotification) -> String {
