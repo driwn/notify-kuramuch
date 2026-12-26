@@ -1,6 +1,10 @@
 //! Everything kept between runs lives in %APPDATA%\Kotik. Passwords and keys are encrypted.
 use crate::{community, inbox::Source, mail, registry, secrets, telegram, text::unix_now};
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -208,8 +212,13 @@ pub fn log(line: &str) {
         let old = read(LOG).unwrap_or_default();
         let _ = fs::write(&path, newer_half(&old));
     }
+    append(&path, line);
+}
+
+/// One write for the whole line: several threads and the guard write into the same file.
+fn append(path: &Path, line: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{} {line}", unix_now());
+        let _ = f.write_all(format!("{} {line}\n", unix_now()).as_bytes());
     }
 }
 
@@ -251,6 +260,21 @@ mod tests {
         for s in [full, Settings::default()] {
             assert_eq!(parse(&print(&s).unwrap()), s);
         }
+    }
+
+    #[test]
+    fn lines_of_several_threads_do_not_mix() {
+        let path = std::env::temp_dir().join(format!("kuramych-log-{}", std::process::id()));
+        std::thread::scope(|s| {
+            for name in ["первый", "второй", "третий"] {
+                let path = &path;
+                s.spawn(move || (0..200).for_each(|_| append(path, name)));
+            }
+        });
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let whole = |l: &str| l.split_once(' ').is_some_and(|(t, name)| t.parse::<i64>().is_ok() && ["первый", "второй", "третий"].contains(&name));
+        assert_eq!((text.lines().count(), text.lines().filter(|l| whole(l)).count()), (600, 600));
     }
 
     #[test]
