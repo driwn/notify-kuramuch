@@ -8,7 +8,12 @@ mod wire;
 
 use record::{place, Record, Talk};
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    time::Instant,
+};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     core::{s, w, Interface, Result, HSTRING, PCWSTR, PWSTR},
@@ -20,17 +25,31 @@ use windows::{
     },
 };
 
-const BAR: i32 = 150;
+const BAR: i32 = 198;
 const HIDE_SECONDS: u32 = 120;
 const NAMES: [&str; 2] = ["VK", "MAX"];
 /// Smaller pages lose their buttons: the sign-in page of MAX does not scroll.
 const ROOM: (f64, f64) = (1000.0, 760.0);
 /// Signs of life of MAX that say nothing: ping, statistics, waiting for the QR code.
 const NOISE: [i64; 4] = [1, 5, 288, 289];
-/// Buttons: two sites, reload, two marks, hide, report.
-const BUTTONS: [&str; 7] = ["VK", "MAX", "Обновить", "Мне написали", "Я ответил(а)", "Спрятать на 2 минуты", "Скопировать отчёт"];
-const HELP: &str = "1. Войдите в VK, потом нажмите «MAX» и войдите туда.   2. Пусть вам напишут в VK и в MAX: после каждого сообщения нажмите «Мне написали».\n\
-3. Ответьте им как обычно, хоть с телефона, и нажмите «Я ответил(а)».   4. Нажмите «Спрятать на 2 минуты», пусть напишут ещё раз.   5. «Скопировать отчёт».";
+/// Versions of VK: the light ones first. The last word of the report on memory is about these names.
+const VERSIONS: [(&str, &str); 3] = [("мессенджер", "https://web.vk.me"), ("мобильный", "https://m.vk.ru/mail"), ("обычный", "https://vk.ru/im")];
+/// The first row shows pages, the second one makes marks. The number is the width.
+const BUTTONS: [(&str, i32); 9] = [
+    ("VK мессенджер", 130),
+    ("VK мобильный", 130),
+    ("VK обычный", 120),
+    ("MAX", 70),
+    ("Обновить", 100),
+    ("Мне написали", 130),
+    ("Я ответил(а)", 130),
+    ("Спрятать на 2 минуты", 180),
+    ("Скопировать отчёт", 160),
+];
+const FIRST_ROW: usize = 5;
+const HELP: &str = "1. Войдите в «VK мессенджер» и в «MAX». Пусть вам напишут в оба, потом ответьте: числа ниже должны вырасти.\n\
+2. Нажмите «Спрятать на 2 минуты», пусть напишут ещё раз.   3. То же самое для «VK мобильный» и «VK обычный».\n\
+4. Нажмите «Скопировать отчёт» и пришлите его.";
 const TIMER: usize = 1;
 
 struct Request {
@@ -51,6 +70,16 @@ struct Site {
     failures: u32,
 }
 
+/// What was seen while one version of VK was open.
+#[derive(Default)]
+struct Usage {
+    last: f64,
+    most: f64,
+    seconds: u32,
+    caught: u32,
+    answered: u32,
+}
+
 struct App {
     hwnd: HWND,
     help: HWND,
@@ -67,6 +96,11 @@ struct App {
     environment: Option<ICoreWebView2Environment>,
     browser: u32,
     peak: (u32, f64, f64),
+    /// Which VK is open, and when it was opened.
+    version: usize,
+    opened: Instant,
+    /// Memory of all windows together by version of VK, on the screen and hidden.
+    usage: BTreeMap<(usize, bool), Usage>,
     note: String,
     /// For tests without a person: seconds to live and the file for the report.
     auto: Option<(u64, PathBuf)>,
@@ -126,6 +160,13 @@ fn arrived(site: usize, place: &str, live: bool, body: &str) {
 
 fn tell(site: usize, live: bool, (name, talks): (String, Vec<Talk>), size: usize) {
     for t in &talks {
+        with(|a| {
+            let u = a.usage.entry((a.version, a.hidden)).or_default();
+            if site == 0 {
+                u.caught += (*t == Talk::Incoming) as u32;
+                u.answered += (*t == Talk::Outgoing) as u32;
+            }
+        });
         let what = match t {
             Talk::Incoming => "ВХОДЯЩЕЕ сообщение",
             Talk::Outgoing => "ОТВЕТ (исходящее)",
@@ -313,14 +354,17 @@ fn arrange() {
         let scale = |v: i32| v * GetDpiForWindow(hwnd) as i32 / 96;
         let mut r = RECT::default();
         let _ = GetClientRect(hwnd, &mut r);
-        let _ = MoveWindow(help, scale(12), scale(8), r.right - scale(24), scale(56), true);
+        let _ = MoveWindow(help, scale(12), scale(8), r.right - scale(24), scale(64), true);
         let mut x = scale(12);
         for (i, b) in buttons.iter().enumerate() {
-            let w = scale([60, 60, 90, 120, 120, 170, 150][i]);
-            let _ = MoveWindow(*b, x, scale(70), w, scale(32), true);
+            if i == FIRST_ROW {
+                x = scale(12);
+            }
+            let w = scale(BUTTONS[i].1);
+            let _ = MoveWindow(*b, x, scale(if i < FIRST_ROW { 76 } else { 114 }), w, scale(32), true);
             x += w + scale(8);
         }
-        let _ = MoveWindow(status, scale(12), scale(110), r.right - scale(24), scale(36), true);
+        let _ = MoveWindow(status, scale(12), scale(153), r.right - scale(24), scale(42), true);
         let area = RECT { top: scale(BAR), ..r };
         for (i, c) in controllers.into_iter().enumerate() {
             let Some(c) = c else { continue };
@@ -329,7 +373,27 @@ fn arrange() {
             let fit = (units(area.right - area.left) / ROOM.0).min(units(area.bottom - area.top) / ROOM.1);
             let _ = c.SetZoomFactor(fit.clamp(0.4, 1.0));
             let _ = c.SetIsVisible(i == shown && !hidden);
+            // Nobody looks at it: caches may go, scripts go on.
+            if let Ok(v) = c.CoreWebView2().and_then(|v| v.cast::<ICoreWebView2_19>()) {
+                let low = i != shown || hidden;
+                let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+                let _ = v.SetMemoryUsageTargetLevel(level);
+            }
         }
+    }
+}
+
+fn show_vk(version: usize) {
+    let view = with(|a| {
+        a.shown = 0;
+        let other = a.version != version;
+        (a.version, a.opened) = (version, if other { Instant::now() } else { a.opened });
+        a.sites[0].view.clone().filter(|_| other)
+    });
+    arrange();
+    if let Some(Some(v)) = view {
+        note(&format!("=== открываю VK {}", VERSIONS[version].0));
+        let _ = unsafe { v.Navigate(&HSTRING::from(VERSIONS[version].1)) };
     }
 }
 
@@ -370,6 +434,12 @@ fn report() -> String {
             );
         }
         out += &format!("Страна по мнению MAX: {}\n", if a.record.country.is_empty() { "неизвестна" } else { &a.record.country });
+        out += "Память всех окон вместе по версиям VK:\n";
+        for ((version, hidden), Usage { last, most, seconds, caught, answered }) in &a.usage {
+            let place = if *hidden { "спрятан" } else { "на экране" };
+            let name = VERSIONS[*version].0;
+            out += &format!("  {name}, {place}: {last:.0} МБ, наибольшая {most:.0}, замер {seconds} с, поймано {caught}, ответов {answered}\n");
+        }
         out += "\nХод событий:\n";
         for line in &a.record.timeline {
             out += &format!("{line}\n");
@@ -409,6 +479,11 @@ fn tick() {
         if now.1 > a.peak.1 {
             a.peak = now;
         }
+        // The page needs some time to load, and the previous one to go away.
+        if a.opened.elapsed().as_secs() >= 20 {
+            let u = a.usage.entry((a.version, a.hidden)).or_default();
+            (u.last, u.most, u.seconds) = (now.1, u.most.max(now.1), u.seconds + 2);
+        }
         let mut parts = Vec::new();
         for (i, name) in NAMES.iter().enumerate() {
             parts.push(format!("{name}: сообщений поймано {}, ответов {}", a.record.incoming[i], a.record.outgoing[i]));
@@ -433,29 +508,30 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         match msg {
             WM_SIZE => arrange(),
             WM_COMMAND => match wp.0 & 0xFFFF {
-                i @ (100 | 101) => {
-                    with(|a| a.shown = i - 100);
+                i @ 100..=102 => show_vk(i - 100),
+                103 => {
+                    with(|a| a.shown = 1);
                     arrange();
                 }
-                102 => {
+                104 => {
                     note("=== нажато «Обновить»");
                     let view = with(|a| a.sites[a.shown].view.clone()).flatten();
                     if let Some(v) = view {
                         let _ = v.Reload();
                     }
                 }
-                103 => {
+                105 => {
                     note("=== нажато «Мне написали»");
                     with(|a| a.note = "Отметил: вам написали.".into());
                     tick();
                 }
-                104 => {
+                106 => {
                     note("=== нажато «Я ответил(а)»");
                     with(|a| a.note = "Отметил: вы ответили.".into());
                     tick();
                 }
-                105 => hide(true),
-                106 => copy_report(),
+                107 => hide(true),
+                108 => copy_report(),
                 _ => {}
             },
             WM_TIMER if wp.0 == TIMER => tick(),
@@ -583,7 +659,7 @@ fn window(shown: bool) -> Result<HWND> {
         };
         let help = child(w!("STATIC"), HELP, 0)?;
         let status = child(w!("STATIC"), "Открываю…", 0)?;
-        let buttons = BUTTONS.iter().enumerate().map(|(i, t)| child(w!("BUTTON"), t, 100 + i)).collect::<Result<Vec<_>>>()?;
+        let buttons = BUTTONS.iter().enumerate().map(|(i, (t, _))| child(w!("BUTTON"), t, 100 + i)).collect::<Result<Vec<_>>>()?;
         with(|a| (a.hwnd, a.help, a.status, a.buttons) = (hwnd, help, status, buttons));
         SetTimer(hwnd, TIMER, 2000, None);
         let _ = ShowWindow(hwnd, if shown { SW_SHOW } else { SW_HIDE });
@@ -607,7 +683,7 @@ fn main() {
         status: HWND::default(),
         buttons: Vec::new(),
         sites: Default::default(),
-        urls: [after("--vk").unwrap_or("https://vk.com/im".into()), after("--max").unwrap_or("https://web.max.ru".into())],
+        urls: [after("--vk").unwrap_or(VERSIONS[0].1.into()), after("--max").unwrap_or("https://web.max.ru".into())],
         shown: 0,
         record: Record::default(),
         started: Instant::now(),
@@ -616,6 +692,9 @@ fn main() {
         environment: None,
         browser: 0,
         peak: (0, 0.0, 0.0),
+        version: 0,
+        opened: Instant::now(),
+        usage: BTreeMap::new(),
         note: "Отчёт без имён, текстов и паролей: только устройство данных.".into(),
         auto,
     };
