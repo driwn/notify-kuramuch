@@ -75,6 +75,9 @@ fn session(origin: &Origin, orders: &Receiver<Dismiss>, emit: &impl Fn(Event), s
     let mut open = None;
     for round in 0u32.. {
         let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?;
+        if round == 0 {
+            log(&format!("{:?}: {} notifications in Windows", origin.source, list.Size()?));
+        }
         let mut present = HashSet::new();
         for i in 0..list.Size()? {
             let Ok(n) = list.GetAt(i) else { continue };

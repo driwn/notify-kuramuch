@@ -977,6 +977,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow, run with: cargo test --release leak_window -- --ignored --nocapture"]
+    fn leak_window() {
+        crate::leak::check("setup window", 1, crate::leak::DRAWING_CACHE, || {
+            open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
+            for page in Page::SETUP.into_iter().chain(Page::HELP) {
+                go(page);
+                for _ in 0..10 {
+                    with(Wizard::tick);
+                }
+            }
+            close();
+        });
+    }
+
+    #[test]
     #[ignore = "replaces what is on the clipboard"]
     fn clipboard_gets_the_link() {
         open(HWND::default(), Settings::default(), Default::default(), false).unwrap();

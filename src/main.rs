@@ -58,6 +58,8 @@ const WM_HELLO: u32 = WM_APP + 5;
 const DRAG_FROM: i32 = 4;
 const HAPPY: Duration = Duration::from_secs(4);
 const ANSWER: Duration = Duration::from_secs(20);
+/// Memory is written to the log every time it has grown by so many MB.
+const GROWN: i64 = 4;
 /// Without smooth motion everything arrives in one step.
 const STEP: f32 = 5.0;
 
@@ -109,6 +111,8 @@ struct App {
     last_full: Option<Instant>,
     last_second: Instant,
     pause: u32,
+    /// Memory last written to the log, in MB, and whether the setup window was open then.
+    memory: (i64, bool),
     /// How long drawing one frame takes, averaged.
     frame_ms: f32,
     tray: Tray,
@@ -286,6 +290,11 @@ impl App {
         let note = self.note();
         let pose = self.inbox.pose(now, self.is_blind(), false);
         self.tray.show(pose, self.inbox.cards.len(), note.as_deref());
+        let (mb, window) = (report::private_bytes() / 1_048_576, wizard::window().is_some());
+        if mb >= self.memory.0 + GROWN || window != self.memory.1 {
+            self.memory = (mb, window);
+            log(&format!("memory {mb} MB, {} cards, setup window {}", self.inbox.cards.len(), if window { "open" } else { "closed" }));
+        }
         // Other topmost windows may have covered the cat.
         let _ = unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
     }
@@ -627,6 +636,7 @@ fn run() -> Result<()> {
             last_full: None,
             last_second: now,
             pause: 0,
+            memory: (0, false),
             frame_ms: 0.0,
             tray: Tray::new(hwnd),
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),

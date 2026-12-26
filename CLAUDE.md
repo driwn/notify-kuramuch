@@ -9,7 +9,7 @@ cargo build --release                          # target/release/kuramych.exe
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
-cargo test --release leak_blind -- --ignored --nocapture              # memory, up to 4 minutes; also leak_card, leak_asleep, leak_poll
+cargo test --release leak_blind -- --ignored --nocapture              # memory, up to 4 minutes; also leak_card, leak_asleep, leak_poll, leak_window
 cargo test --release speed -- --ignored --nocapture                   # cost of a frame
 cargo test online -- --ignored                                        # real servers, no accounts needed
 kuramych.exe --render out.bmp [scale]          # all moods with cards
@@ -63,14 +63,14 @@ To read a report: check out the commit in its first line ("+" means there were u
 - **Telegram Desktop** shows its own popups by default; Windows notifications must be turned on in its settings. It has no link that opens a chat with a person without a public name.
 - **Telegram bot**: Business Mode must be on in BotFather, then the owner adds the bot in «Автоматизация чатов». Every update comes once and is kept by Telegram for a day, so waiting chats are saved (encrypted) in `telegram.txt`. The docs do not say outright that the owner's own messages reach the bot, hence `sees_answers`. After a quiet week update numbers may start lower, so the offset is dropped once everything is confirmed.
 - **Telegram works in the shops only through a VPN or proxy.** WinHTTP uses the system proxy; a proxy set inside Telegram does not help the bot.
-- **MAX has no API for personal chats.** Its Windows program has both own popups and Windows notifications; which is the default is not checked yet.
+- **MAX has no API for personal chats.** Its Windows program has both own popups and Windows notifications; on the owner's PC it showed no Windows notifications by default (report of 2026-12-26).
 - **An answer in the community** is an outgoing message with `admin_author_id`. Automatic greetings do not have it.
 - **Mail.ru IMAP**: no IDLE; commands sent before the previous answer are ignored, so one at a time; the Sent folder is found through `XLIST`.
 - **Versions are pinned** (`windows` 0.58, `schannel` 0.1.27). Newer ones need `dlltool` with an assembler, which the gnu toolchain without Visual Studio does not have. There is no resource compiler either: `build.rs` writes the object file with the resources itself.
 - **An activation context left on inside a window procedure kills the program** (0xC015000F, no panic in the log). The manifest in the exe makes such contexts unnecessary, do not bring them back.
 - **Mail.ru access type** must be «Полный доступ к Почте». Since 2026 some mailboxes get app passwords only with a paid Mail Space subscription.
 - **Labels and links of VK, Telegram and MAX in the setup** (`?act=tokens`, `settings?act=notify`, «Использовать уведомления Windows») come from docs and search, not from the logged-in pages. See `PLAN.md`.
-- **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. It fills about 4 MB of caches in steps at random moments and then stays under that ceiling, so growth in the first hour is not a leak. `leak.rs` has the measured limit.
+- **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. It fills about 4 MB of caches in steps at random moments and then stays under that ceiling, so growth in the first hour is not a leak. `leak.rs` has the measured limit. In session 0 the cat takes 8 to 12 MB, with the setup window open about 21 MB, mail adds 2 MB, opening links 1.5 MB. On the owner's PC a report showed 36.7 MB after 21 minutes; not explained yet, see `PLAN.md`.
 
 ## Rules
 

@@ -7,6 +7,7 @@ use crate::{
     registry,
     settings::{self, Settings},
     text::{local_time, unix_now},
+    wizard,
 };
 use std::mem::size_of;
 use windows::{
@@ -119,7 +120,9 @@ fn compose(s: &Settings, notes: Option<&[Option<String>; Source::COUNT]>, list: 
     let scale = unsafe { GetDpiForSystem() } * 100 / 96;
     let mut out = format!("Отчёт Мистера Курамыча {VERSION}\n{}, {}, экран {scale}%\n", local_time(unix_now()), windows_version());
     if let Some(age) = crash::age() {
-        out += &format!("Работаю {}, память {:.1} МБ\n", span(age.as_secs() as i64), private_bytes() as f64 / 1_048_576.0);
+        let window = if wizard::window().is_some() { "открыто" } else { "закрыто" };
+        let memory = private_bytes() as f64 / 1_048_576.0;
+        out += &format!("Работаю {}, память {memory:.1} МБ, окно настройки {window}\n", span(age.as_secs() as i64));
     }
     out += &format!("\n{}\n{}\nЖурнал:\n", sources(s, notes), crashes(list));
     let room = LIMIT.saturating_sub(out.chars().count());
