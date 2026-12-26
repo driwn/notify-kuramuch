@@ -230,8 +230,10 @@ impl Wizard {
             (self.mood, self.mood_until) = (Pose::Awake, None);
         }
         let mood = if self.busy || self.testing.is_some() { Pose::Nervous } else { self.mood };
+        let before = (self.stage.pose, self.stage.frame());
         self.stage.advance(dt, &[], None, mood);
-        if self.canvas.draw(Some(pages::CAT_PLACE), || pages::cat(&self.canvas, &self.stage)).is_ok() {
+        let changed = before != (self.stage.pose, self.stage.frame());
+        if changed && self.canvas.draw(Some(pages::CAT_PLACE), || pages::cat(&self.canvas, &self.stage)).is_ok() {
             let r = self.pixels(&pages::CAT_PLACE);
             unsafe {
                 let dc = GetDC(self.hwnd);

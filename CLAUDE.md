@@ -17,6 +17,7 @@ kuramych.exe --render-motion out.bmp [scale]   # frames of every change of mood
 kuramych.exe --render-fury out.bmp [scale]     # the run with fire
 kuramych.exe --render-setup folder [scale]     # every page of the setup window
 kuramych.exe --render-icon assets/kuramych.ico # the icon, from the cat's face
+node tools/sprites.js [sheet.png]              # bakes assets/cat.bin from the owner's pictures; the sheet shows ten frames of every mood
 powershell -File docs/pictures.ps1             # redraws docs/img for the README
 python tools/where.py EXE 1A2B 3C4D             # function names for the addresses in an error report
 ```
@@ -31,9 +32,10 @@ Claude's commands run in Windows session 0: no visible windows, no toasts, no sc
 |---|---|
 | `main.rs` | window, mouse, menu, timer, starts one thread per source |
 | `inbox.rs` | cards, waiting time, mood, sounds; no Windows calls |
-| `stage.rs` | motion between states, time-based; no Windows calls |
+| `stage.rs` | sliding cards (smooth) and the number of the cat's frame (5 a second); no Windows calls |
+| `sprite.rs` | unpacks the frames of the current mood, scales them |
 | `layout.rs` | where things are and what was clicked; no Windows calls |
-| `canvas.rs` | Direct2D surface: shapes, text, one shared brush |
+| `canvas.rs` | Direct2D surface: shapes, ready pixels, text, one shared brush |
 | `paint.rs` | the cat, the cards, the fire, the icon |
 | `toasts.rs` | personal VK, Telegram and MAX through Windows notifications of the browser or the program |
 | `telegram.rs` | Telegram through a bot of the owner in Secretary (Business) Mode |
@@ -53,7 +55,7 @@ Claude's commands run in Windows session 0: no visible windows, no toasts, no sc
 
 A source thread sends `Event::Card` (notifications: one new card) or `Event::Snapshot` (community, mail, Telegram bot: everything that waits; what is missing has been answered). `Card::by_hand` marks cards whose answer cannot be seen: they leave on click. Never send a snapshot after a failure, or waiting customers would vanish. Threads end when the window drops their sender; events of old threads are ignored by the generation number of their source. New settings restart only the sources they change.
 
-The cat starts a second process of the same exe, `--guard <pid>`, which only waits for its end (about 1.4 MB private, 0.1 MB in RAM). An exit code of 0xC… is a crash: the guard adds it to `crashes.txt` and starts the cat again, up to three crashes in ten minutes. The reason itself is written to `crash.txt` by the dying process, from a vectored handler or the panic hook.
+The cat starts a second process of the same exe, `--guard <pid>`, which only waits for its end (about 1.4 MB private, 0.1 MB in RAM). An exit code of 0xC… is a crash: the guard adds it to `crashes.txt` and starts the cat again, up to three crashes in ten minutes. After a deliberate close (menu, Alt+F4, end of the Windows session: `closing.txt`) it never does. The reason itself is written to `crash.txt` by the dying process, from a vectored handler or the panic hook.
 
 To read a report: check out the commit in its first line ("+" means there were uncommitted changes), build with symbols as `tools/where.py` says, and give it the numbers after `kuramych+`.
 
@@ -83,4 +85,5 @@ To read a report: check out the commit in its first line ("+" means there were u
 - A refusal (wrong password, wrong key) is `Fail::slow`: retrying often may lock the account.
 - `restore` in `browser.rs` must keep undoing what `allow` does. Tests use a throwaway key under HKCU, never the real policies.
 - Do not borrow the app (`with_app`) around a menu, a message box or anything with its own message loop.
+- The cat is pixel art by the owner (`assets/новый курамыч`), animated at five frames a second at the owner's request. Moods without a picture (nervous, blind) are put together from the others in `tools/sprites.js`.
 - Text on the screen is Russian and says what to do. Code, comments and commits are in English.

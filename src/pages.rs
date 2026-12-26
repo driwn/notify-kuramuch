@@ -5,7 +5,7 @@ use crate::{
     browser::{self, Site},
     canvas::{Canvas, Font, Rgb},
     inbox::{Pose, Source},
-    layout::{Rect, CAT, CAT_H, CAT_W},
+    layout::{Rect, CAT_H, CAT_W},
     paint::{Cat, EDGE, GREY, INK, PAPER, WARN},
     settings::Settings,
     stage::Stage,
@@ -836,14 +836,8 @@ pub fn paint(c: &Canvas, fonts: &Fonts, items: &[Item], v: &View, stage: &Stage,
             Item::Mood(r, pose, title, text) => {
                 c.panel(r, 10.0, 0xFFFFFF, EDGE, 1.0)?;
                 let mut s = Stage::default();
-                (0..80).for_each(|_| s.advance(0.031, &[], None, *pose));
-                if *pose == Pose::Fury {
-                    // On the near side of his circle, with the whole tail of fire behind him.
-                    s.lap = 1.75;
-                    c.sized(0.5, r.x - 34.0, r.y + 17.0, || Cat { p: c, s: &s, x: CAT.x, y: 0.0 }.draw())?;
-                } else {
-                    c.sized(0.62, r.x + 5.0, r.y + (r.h - CAT_H * 0.62) / 2.0, || Cat { p: c, s: &s, x: 0.0, y: 0.0 }.draw())?;
-                }
+                s.advance(0.0, &[], None, *pose);
+                c.sized(0.7, r.x + 2.0, r.y + (r.h - CAT_H * 0.7) / 2.0, || Cat { p: c, s: &s, x: 0.0, y: 0.0 }.still())?;
                 let at = Rect { x: r.x + 96.0, y: r.y + 10.0, w: r.w - 102.0, h: 22.0 };
                 c.text(title, &fonts.bold, at, INK)?;
                 c.text(text, &fonts.small, Rect { y: at.y + 21.0, h: r.h - 33.0, ..at }, INK)?;

@@ -3,7 +3,6 @@ use crate::{
     canvas::{Canvas, Rgb},
     inbox::Pose,
     paint,
-    stage::Look,
 };
 use std::{ffi::c_void, mem::size_of};
 use windows::{
@@ -93,7 +92,7 @@ impl Tray {
             HICON::default()
         } else {
             let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
-            let Ok(icon) = paint::icon(size, &Look::of(face.pose), face.dot).and_then(|c| to_icon(&c)) else { return };
+            let Ok(icon) = paint::icon(size, face.pose, face.dot).and_then(|c| to_icon(&c)) else { return };
             std::mem::replace(&mut self.icon, icon)
         };
         let mut d = self.data();
@@ -142,7 +141,7 @@ mod tests {
 
     #[test]
     fn picture_becomes_an_icon() {
-        let icon = to_icon(&paint::icon(16, &Look::of(Pose::Angry), Some(RED)).unwrap()).unwrap();
+        let icon = to_icon(&paint::icon(16, Pose::Angry, Some(RED)).unwrap()).unwrap();
         assert!(!icon.is_invalid());
         unsafe { DestroyIcon(icon) }.unwrap();
     }
