@@ -28,7 +28,7 @@ mod wizard;
 mod worker;
 
 use browser::{Browser, Site};
-use inbox::{Inbox, Source};
+use inbox::{Inbox, Key, Source};
 use layout::{clamp_corner, Hit, CAT_H, CAT_W};
 use paint::Painter;
 use settings::{log, Settings};
@@ -58,6 +58,8 @@ const WM_HELLO: u32 = WM_APP + 5;
 const DRAG_FROM: i32 = 4;
 const HAPPY: Duration = Duration::from_secs(4);
 const ANSWER: Duration = Duration::from_secs(20);
+/// Right after the cards have moved by themselves a click may hit not what the person was aiming at.
+const SETTLE: Duration = Duration::from_millis(500);
 /// Memory is written to the log every time it has grown by so many MB.
 const GROWN: i64 = 4;
 /// Without smooth motion everything arrives in one step.
@@ -65,6 +67,8 @@ const STEP: f32 = 5.0;
 
 struct Press {
     hit: Hit,
+    /// The card under the mouse.
+    key: Option<Key>,
     cursor: (i32, i32),
     corner: (i32, i32),
     moved: bool,
@@ -103,6 +107,8 @@ struct App {
     events: Receiver<(u32, Source, Event)>,
     dismissed: String,
     happy_until: Option<Instant>,
+    /// When messages last moved the cards.
+    shifted: Option<Instant>,
     /// There was a crash and the report is not copied yet.
     crashed: bool,
     /// The answer to copying the report, and until when it is shown.
@@ -174,6 +180,7 @@ impl App {
 
     fn take_events(&mut self) -> News {
         let mut news = News::default();
+        let before = self.inbox.keys();
         while let Ok((generation, source, event)) = self.events.try_recv() {
             if generation != self.generation[source as usize] {
                 continue;
@@ -201,6 +208,9 @@ impl App {
                     }
                 }
             }
+        }
+        if before != self.inbox.keys() {
+            self.shifted = Some(Instant::now());
         }
         self.ring();
         news
@@ -332,8 +342,19 @@ impl App {
         layout::layout(self.inbox.cards.len(), self.note().is_some()).hit(x, y)
     }
 
+    fn key(&self, hit: Hit) -> Option<Key> {
+        match hit {
+            Hit::Card(i) | Hit::Close(i) => self.inbox.cards.get(i).map(|c| c.key),
+            _ => None,
+        }
+    }
+
     fn press(&mut self, lp: LPARAM) {
-        self.press = Some(Press { hit: self.hit(lp), cursor: cursor(), corner: self.corner, moved: false });
+        let mut hit = self.hit(lp);
+        if matches!(hit, Hit::Card(_) | Hit::Close(_)) && self.shifted.is_some_and(|t| t.elapsed() < SETTLE) {
+            hit = Hit::Nothing;
+        }
+        self.press = Some(Press { hit, key: self.key(hit), cursor: cursor(), corner: self.corner, moved: false });
         unsafe { SetCapture(self.hwnd) };
     }
 
@@ -364,7 +385,7 @@ impl App {
             return None;
         }
         let (index, open) = match self.hit(lp) {
-            hit if hit != p.hit => return None,
+            hit if hit != p.hit || self.key(hit) != p.key => return None,
             Hit::Close(i) => (i, false),
             Hit::Card(i) => (i, true),
             Hit::Note => return (self.crashed && self.answer.is_none()).then_some(Click::CopyReport),
@@ -612,6 +633,9 @@ fn run() -> Result<()> {
         }
         let saved = settings::load();
         let first_run = saved.is_none();
+        if first_run {
+            settings::set_autostart(true); // nobody would remember to start it every morning
+        }
         let settings = saved.unwrap_or_else(|| Settings { browser: browser::default().id.into(), ..Default::default() });
         let (events_in, events) = channel();
         let now = Instant::now();
@@ -630,6 +654,7 @@ fn run() -> Result<()> {
             events,
             dismissed: settings::load_dismissed(),
             happy_until: None,
+            shifted: None,
             crashed: crash::unseen(),
             answer: None,
             last_tick: now,

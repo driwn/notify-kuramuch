@@ -124,6 +124,10 @@ impl Inbox {
         }
     }
 
+    pub fn keys(&self) -> Vec<Key> {
+        self.cards.iter().map(|c| c.key).collect()
+    }
+
     pub fn forget(&mut self, source: Source) {
         self.cards.retain(|c| c.key.source != source);
     }

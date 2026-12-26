@@ -91,7 +91,9 @@ fn parse(text: &str) -> Settings {
     let get = |key: &str| text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim());
     let number = |key: &str| get(key).and_then(|v| v.parse::<i64>().ok());
     let line = |key: &str| get(key).unwrap_or("").to_owned();
-    let secret = |key: &str| get(key).and_then(secrets::unprotect).filter(|s| !s.is_empty());
+    // What Windows cannot decrypt becomes empty: the server refuses it, and the cat says so. To drop
+    // the source would mean to stop watching without a word.
+    let secret = |key: &str| get(key).filter(|v| !v.is_empty()).map(|v| secrets::unprotect(v).unwrap_or_default());
     let flag = |key: &str| get(key) == Some("1");
     let since = |key: &str| number(key).unwrap_or_else(unix_now);
     Settings {
@@ -285,6 +287,16 @@ mod tests {
 
     #[test]
     fn broken_settings_fall_back_to_defaults() {
-        assert_eq!(parse("corner=abc\nwhat\n=\nsound\nmail=a@b.ru\nmail_password=zz\nvk_key="), Settings::default());
+        assert_eq!(parse("corner=abc\nwhat\n=\nsound\nmail=a@b.ru\nmail_password=\nvk_key="), Settings::default());
+    }
+
+    #[test]
+    fn a_password_that_cannot_be_read_is_not_forgotten() {
+        let s = parse("mail=a@b.ru\nmail_password=zz\nvk_key=0011\ntelegram_key=0011");
+        assert_eq!(s.mail.as_ref().map(|m| m.password.as_str()), Some(""));
+        assert_eq!(s.community.as_ref().map(|c| c.token.as_str()), Some(""));
+        assert_eq!(s.bot.as_ref().map(|b| b.token.as_str()), Some(""));
+        let again = parse(&print(&s).unwrap());
+        assert!(again.mail.is_some() && again.community.is_some() && again.bot.is_some());
     }
 }

@@ -6,7 +6,11 @@ use crate::{
     worker::{wait, Dismiss, Event, Fail, Res},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::mpsc::Receiver, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc::Receiver,
+    time::Duration,
+};
 
 const POLL: Duration = Duration::from_secs(10);
 const VERSION: &str = "5.199";
@@ -115,14 +119,27 @@ fn name(answer: &Value, peer: i64) -> String {
     .unwrap_or_else(|| "Заказчик из VK".into())
 }
 
-/// Conversations resolved through their history: peer to (last message id, the message that waits).
-type Resolved = HashMap<i64, (i64, Option<Value>)>;
+/// What is kept between the rounds.
+#[derive(Default)]
+struct Memory {
+    /// Conversations resolved through their history: peer to (last message id, the message that waits).
+    resolved: HashMap<i64, (i64, Option<Value>)>,
+    /// Cards of the last round, None before the first one.
+    cards: Option<Vec<Card>>,
+}
 
-fn waiting(api: &impl Api, a: &Account, group: i64, resolved: &mut Resolved) -> Res<Vec<Card>> {
-    let v = api.call("messages.getConversations", &[("count", "50".into()), ("extended", "1".into())])?;
+/// VK gives the conversations with the latest messages. The first time as many as it can, there may be
+/// holidays behind us. Later a short list is enough: a conversation leaves it only because others are
+/// newer, so a customer who was waiting there still waits.
+fn waiting(api: &impl Api, a: &Account, group: i64, memory: &mut Memory) -> Res<Vec<Card>> {
+    let count = if memory.cards.is_none() { "200" } else { "50" };
+    let v = api.call("messages.getConversations", &[("count", count.into()), ("extended", "1".into())])?;
+    let resolved = &mut memory.resolved;
+    let mut listed = HashSet::new();
     let mut cards = Vec::new();
     for item in v["items"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let (peer, last) = (item["conversation"]["peer"]["id"].as_i64().unwrap_or(0), &item["last_message"]);
+        listed.insert(peer as u64);
         if peer == 0 || last["date"].as_i64().unwrap_or(0) < a.since {
             continue;
         }
@@ -152,12 +169,14 @@ fn waiting(api: &impl Api, a: &Account, group: i64, resolved: &mut Resolved) -> 
             by_hand: false,
         });
     }
+    cards.extend(memory.cards.take().unwrap_or_default().into_iter().filter(|c| !listed.contains(&c.key.id)));
+    memory.cards = Some(cards.clone());
     Ok(cards)
 }
 
 pub fn watch(a: Account, orders: Receiver<Dismiss>, emit: impl Fn(Event)) {
     let api = Online(&a.token);
-    let mut resolved = Resolved::new();
+    let mut memory = Memory::default();
     let mut id = Some(a.group).filter(|g| *g != 0);
     loop {
         let round = (|| {
@@ -165,7 +184,7 @@ pub fn watch(a: Account, orders: Receiver<Dismiss>, emit: impl Fn(Event)) {
                 Some(g) => g,
                 None => *id.insert(group(&api)?.0),
             };
-            waiting(&api, &a, group, &mut resolved)
+            waiting(&api, &a, group, &mut memory)
         })();
         let pause = match round {
             Ok(cards) => {
@@ -230,7 +249,7 @@ mod tests {
             ]),
             json!({}),
         );
-        let cards = waiting(&api, &account(), 42, &mut Resolved::new()).unwrap();
+        let cards = waiting(&api, &account(), 42, &mut Memory::default()).unwrap();
         assert_eq!(cards.len(), 1);
         assert_eq!((cards[0].title.as_str(), cards[0].body.as_str()), ("Анна Петрова", "Сколько стоит печать?"));
         assert_eq!(cards[0].url, "https://vk.com/gim42?sel=10");
@@ -243,9 +262,9 @@ mod tests {
         let asked = json!({ "id": 8, "date": 2000, "out": 0, "text": "Работаете?" });
         let person = json!({ "id": 7, "date": 1900, "out": 1, "admin_author_id": 7, "text": "Да" });
         let api = fake(json!([talk(10, auto.clone())]), json!({ "items": [auto, asked, person] }));
-        let mut resolved = Resolved::new();
+        let mut memory = Memory::default();
         for _ in 0..3 {
-            let cards = waiting(&api, &account(), 42, &mut resolved).unwrap();
+            let cards = waiting(&api, &account(), 42, &mut memory).unwrap();
             assert_eq!(cards[0].body, "Работаете?");
         }
         let asked_history = api.calls.borrow().iter().filter(|c| c.starts_with("messages.getHistory")).count();
@@ -253,7 +272,25 @@ mod tests {
 
         let person_first = json!({ "items": [{ "id": 9, "out": 1 }, { "id": 8, "out": 1, "admin_author_id": 7 }, { "id": 7, "out": 0 }] });
         let api = fake(json!([talk(10, json!({ "id": 9, "date": 2001, "out": 1 }))]), person_first);
-        assert!(waiting(&api, &account(), 42, &mut Resolved::new()).unwrap().is_empty());
+        assert!(waiting(&api, &account(), 42, &mut Memory::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_customer_pushed_out_of_the_list_still_waits() {
+        let asks = |peer: i64| talk(peer, json!({ "id": peer, "date": 2000, "out": 0, "text": "Работаете?" }));
+        let answered = |peer: i64| talk(peer, json!({ "id": 90, "date": 2100, "out": 1, "admin_author_id": 7 }));
+        let mut memory = Memory::default();
+        let mut round = |items: Value| {
+            let api = fake(items, json!({}));
+            let mut peers: Vec<u64> = waiting(&api, &account(), 42, &mut memory).unwrap().iter().map(|c| c.key.id).collect();
+            peers.sort_unstable();
+            let first = api.calls.borrow()[0].contains("\"200\"");
+            (peers, first)
+        };
+        assert_eq!(round(json!([asks(10), asks(11)])), (vec![10, 11], true));
+        assert_eq!(round(json!([asks(12)])), (vec![10, 11, 12], false), "nobody has answered 10 and 11");
+        assert_eq!(round(json!([answered(10), asks(12)])), (vec![11, 12], false));
+        assert_eq!(round(json!([])), (vec![11, 12], false));
     }
 
     #[test]

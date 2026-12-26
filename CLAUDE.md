@@ -64,6 +64,7 @@ To read a report: check out the commit in its first line ("+" means there were u
 - **Telegram bot**: Business Mode must be on in BotFather, then the owner adds the bot in «Автоматизация чатов». Every update comes once and is kept by Telegram for a day, so waiting chats are saved (encrypted) in `telegram.txt`. The docs do not say outright that the owner's own messages reach the bot, hence `sees_answers`. After a quiet week update numbers may start lower, so the offset is dropped once everything is confirmed.
 - **Telegram works in the shops only through a VPN or proxy.** WinHTTP uses the system proxy; a proxy set inside Telegram does not help the bot.
 - **MAX has no API for personal chats.** Its Windows program has both own popups and Windows notifications; on the owner's PC it showed no Windows notifications by default (report of 2026-12-26).
+- **VK lists only the latest conversations.** One that falls off the list has not been answered, so `community.rs` keeps its card; the first request after a start asks for 200, the later ones for 50.
 - **An answer in the community** is an outgoing message with `admin_author_id`. Automatic greetings do not have it.
 - **Mail.ru IMAP**: no IDLE; commands sent before the previous answer are ignored, so one at a time; the Sent folder is found through `XLIST`.
 - **Versions are pinned** (`windows` 0.58, `schannel` 0.1.27). Newer ones need `dlltool` with an assembler, which the gnu toolchain without Visual Studio does not have. There is no resource compiler either: `build.rs` writes the object file with the resources itself.
@@ -75,7 +76,7 @@ To read a report: check out the commit in its first line ("+" means there were u
 ## Rules
 
 - Memory and CPU matter more than features: the PCs are weak. Measure after changes in drawing or polling.
-- A false "answered" is the worst bug: the customer is lost silently. When in doubt, keep the card.
+- A false "answered" is the worst bug: the customer is lost silently. When in doubt, keep the card. The same goes for a source that stops being watched: a password Windows cannot decrypt is kept as an empty one, so that the server refuses it and the cat says so.
 - The mailbox is read-only: `EXAMINE` and `BODY.PEEK` only. A test guards it.
 - Commit before the release build that goes to the owner, or the report will not name the exact code.
 - Names and texts of customers, passwords and keys never go to the log or the error report. Secrets are stored only through `secrets.rs`.

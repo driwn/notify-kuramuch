@@ -9,6 +9,7 @@ use schannel::{
     tls_stream::Builder,
 };
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -19,8 +20,8 @@ use std::{
 const HOST: &str = "imap.mail.ru";
 const POLL: Duration = Duration::from_secs(20);
 const NET: Duration = Duration::from_secs(25);
-/// Older letters are not brought up again.
-const DEPTH: i64 = 3 * 86_400;
+/// Older letters are not brought up again. Longer than the New Year holidays, when nobody looks.
+const DEPTH: i64 = 14 * 86_400;
 const MAX_LITERAL: usize = 1 << 20;
 const WEB: &str = "https://e.mail.ru/inbox/";
 const FIELDS: &str = "FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED";
@@ -231,8 +232,15 @@ fn waiting(inbox: &Folder, sent: &Folder, a: &Account) -> Vec<Card> {
 }
 
 fn connect() -> Res<Imap<impl Read + Write>> {
-    let address = (HOST, 993).to_socket_addrs().map_err(net)?.next().ok_or_else(|| Fail::new("не нашёл сервер почты".into()))?;
-    let tcp = TcpStream::connect_timeout(&address, NET).map_err(net)?;
+    // The first address may be of a kind that does not work here, such as IPv6.
+    let mut tcp = Err(Fail::new("не нашёл сервер почты".into()));
+    for address in (HOST, 993).to_socket_addrs().map_err(net)? {
+        tcp = TcpStream::connect_timeout(&address, NET).map_err(net);
+        if tcp.is_ok() {
+            break;
+        }
+    }
+    let tcp = tcp?;
     tcp.set_read_timeout(Some(NET)).and_then(|_| tcp.set_write_timeout(Some(NET))).map_err(net)?;
     let cred = SchannelCred::builder().acquire(Direction::Outbound).map_err(net)?;
     let tls = Builder::new().domain(HOST).connect(cred, tcp).map_err(|_| Fail::new("почта: не удалось защитить соединение".into()))?;
@@ -266,8 +274,15 @@ fn session<S: Read + Write>(imap: &mut Imap<S>, a: &Account, orders: &Receiver<D
 
 pub fn watch(a: Account, orders: Receiver<Dismiss>, emit: impl Fn(Event)) {
     loop {
-        match connect().and_then(|mut imap| session(&mut imap, &a, &orders, &emit)) {
+        let worked = Cell::new(false);
+        let told = |event| {
+            worked.set(worked.get() || matches!(event, Event::Snapshot(_)));
+            emit(event);
+        };
+        match connect().and_then(|mut imap| session(&mut imap, &a, &orders, &told)) {
             Ok(()) => return,
+            // Servers close long connections from time to time. It is trouble only if a new one fails.
+            Err(_) if worked.get() => {}
             Err(e) => {
                 emit(Event::Problem(Some(e.text.clone())));
                 if wait(&orders, e.retry, |_| {}) {
@@ -324,7 +339,9 @@ mod tests {
                 say = "* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n".into();
             } else if command.starts_with("UID SEARCH") {
                 let all = if self.in_sent { &m.sent } else { &m.inbox };
-                let hits = all.iter().filter(|x| !(command.contains("UNANSWERED") && x.2.contains("Answered")));
+                let day = command.rsplit(' ').next().unwrap();
+                let since = parse_imap_date(&format!("{day} 00:00:00 +0000")).unwrap();
+                let hits = all.iter().filter(|x| x.1 >= since && !(command.contains("UNANSWERED") && x.2.contains("Answered")));
                 say = format!("* SEARCH{}\r\n", hits.map(|x| format!(" {}", x.0)).collect::<String>());
             } else if let Some(set) = command.strip_prefix("UID FETCH ") {
                 let set: Vec<u64> = set.split(' ').next().unwrap().split(',').map(|n| n.parse().unwrap()).collect();
@@ -408,6 +425,23 @@ mod tests {
         assert_eq!(round(&m), [anna], "a letter to a similar address is not an answer");
         m.borrow_mut().sent.push((2, now, "", head("shop@mail.ru", "New", "To: \"Anna\" <Anna@ya.ru>\r\n")));
         assert_eq!(round(&m), [], "answered by a new letter to the same person");
+    }
+
+    #[test]
+    fn letters_wait_through_the_holidays() {
+        let m = Rc::new(RefCell::new(Mailbox::default()));
+        m.borrow_mut().inbox = vec![(1, unix_now() - 10 * 86_400, "", head("a@ya.ru", "Before the holidays", ""))];
+        let since = Account { since: 0, ..account("pa\"ss") };
+        let (stop, orders) = channel();
+        drop(stop);
+        let shown = Cell::new(0);
+        session(&mut open(&m), &since, &orders, &|e| {
+            if let Event::Snapshot(cards) = e {
+                shown.set(cards.len());
+            }
+        })
+        .unwrap();
+        assert_eq!(shown.get(), 1);
     }
 
     #[test]

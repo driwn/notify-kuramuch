@@ -552,7 +552,7 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 f.step("Закройте все окна этого браузера и откройте MAX снова.", None);
             } else {
                 f.step("Установите программу MAX на этот компьютер и войдите в аккаунт точки.", Some(("Скачать MAX", Act::Open(Link::MaxProgram))));
-                f.step("В настройках MAX включите уведомления. Если там есть выбор, пусть их показывает Windows, а не сам MAX.", None);
+                f.step("В настройках MAX включите уведомления. Пусть их показывает Windows: окошки самого MAX я не вижу. Нет такого выбора? Нажмите в шаге 1 на браузер.", None);
             }
             f.step("Нажмите «Проверить» и попросите кого-нибудь написать вам в MAX.", Some(("Проверить", Act::Test(Source::Max))));
         }
@@ -576,7 +576,7 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 format!("{}{}", max.map_or("Через программу".into(), |b| format!("Через {}", b.name)), untested(s.max)),
             );
             f.y += 6.0;
-            f.switch("Запускать меня вместе с Windows (советую включить)", Act::Autostart, v.autostart);
+            f.switch("Запускать меня вместе с Windows (не выключайте)", Act::Autostart, v.autostart);
             f.switch("Звук, когда приходит сообщение", Act::Sound, s.sound);
             f.switch("Плавная анимация (выключите, если компьютер тормозит)", Act::Smooth, s.smooth);
         }
