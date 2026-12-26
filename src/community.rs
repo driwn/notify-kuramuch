@@ -18,6 +18,9 @@ const VERSION: &str = "5.199";
 #[derive(Clone, PartialEq, Debug)]
 pub struct Account {
     pub token: String,
+    /// VK id of the community, 0 when not known yet.
+    pub group: i64,
+    pub name: String,
     /// VK id of the owner, 0 when alerts are off.
     pub owner: i64,
     /// Messages older than the connection are not shown.
@@ -63,11 +66,11 @@ pub fn group(api: &impl Api) -> Res<(i64, String)> {
     Ok((id, g["name"].as_str().unwrap_or("").to_owned()))
 }
 
-/// For the settings window: does the key open the community's messages? Returns its name.
-pub fn check(api: &impl Api) -> Res<String> {
-    let (_, name) = group(api)?;
+/// For the setup window: does the key open the community's messages? Returns its id and name.
+pub fn check(api: &impl Api) -> Res<(i64, String)> {
+    let found = group(api)?;
     api.call("messages.getConversations", &[("count", "1".into())])?;
-    Ok(name)
+    Ok(found)
 }
 
 /// The owner's id from a link, a short name or a number.
@@ -197,7 +200,7 @@ fn waiting(api: &impl Api, a: &Account, group: i64, resolved: &mut Resolved) -> 
 pub fn watch(a: Account, orders: Receiver<Order>, emit: impl Fn(Event)) {
     let api = Online(&a.token);
     let mut resolved = Resolved::new();
-    let mut id = None;
+    let mut id = Some(a.group).filter(|g| *g != 0);
     let mut alerts = Alerts::default();
     loop {
         let round = (|| {
@@ -264,7 +267,7 @@ mod tests {
     }
 
     fn account() -> Account {
-        Account { token: "secret".into(), owner: 99, since: 1000 }
+        Account { token: "secret".into(), group: 42, name: String::new(), owner: 99, since: 1000 }
     }
 
     #[test]

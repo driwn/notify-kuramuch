@@ -22,7 +22,7 @@ pub struct Look {
 }
 
 impl Look {
-    fn of(pose: Pose) -> Self {
+    pub fn of(pose: Pose) -> Self {
         let up = Self { awake: 1.0, ..Default::default() };
         match pose {
             Pose::Sleep => Self::default(),

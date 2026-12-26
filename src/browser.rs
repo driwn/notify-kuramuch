@@ -1,6 +1,13 @@
 //! The browser that shows personal VK messages, and its notification settings.
 use crate::registry::*;
-use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows::{
+    core::{w, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::HWND,
+        System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+};
 
 const SITES: [&str; 3] = ["https://vk.com", "https://vk.ru", "https://web.vk.me"];
 const LIST: &str = "NotificationsAllowedForUrls";
@@ -35,6 +42,25 @@ pub static ALL: [Browser; 5] = [
     Browser { id: "firefox", name: "Firefox", process: "firefox.exe", marks: &["firefox"], policy: None },
 ];
 
+/// Places in `ALL` of the browsers found on this computer, all of them when none is found.
+pub fn installed() -> Vec<usize> {
+    const CLIENTS: &str = "SOFTWARE\\Clients\\StartMenuInternet";
+    let names: Vec<String> = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().flat_map(|root| subkeys(root, CLIENTS)).collect();
+    let found: Vec<usize> = (0..ALL.len()).filter(|i| names.iter().any(|n| ALL[*i].owns(n))).collect();
+    if found.is_empty() {
+        (0..ALL.len()).collect()
+    } else {
+        found
+    }
+}
+
+/// The browser that opens links on this computer.
+pub fn default() -> &'static Browser {
+    const CHOICE: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice";
+    let id = get_text(HKEY_CURRENT_USER, CHOICE, "ProgId").unwrap_or_default();
+    ALL.iter().find(|b| b.owns(&id)).unwrap_or(&ALL[0])
+}
+
 pub fn by_id(id: &str) -> &'static Browser {
     ALL.iter().find(|b| b.id == id).unwrap_or(&ALL[0])
 }
@@ -47,6 +73,22 @@ impl Browser {
 
     pub fn can_be_set_up(&self) -> bool {
         self.policy.is_some()
+    }
+
+    /// VK is already on the list of allowed sites.
+    pub fn is_set_up(&self) -> bool {
+        self.policy.is_some_and(|p| listed(HKEY_LOCAL_MACHINE, p).iter().any(|(_, site)| site == SITES[0]))
+    }
+
+    /// Opens a page in this browser, whatever the default one is.
+    pub fn open(&self, url: &str) {
+        let run = |file: &str, arguments: &str| unsafe {
+            let (file, arguments) = (HSTRING::from(file), HSTRING::from(arguments));
+            ShellExecuteW(HWND::default(), w!("open"), &file, &arguments, PCWSTR::null(), SW_SHOWNORMAL).0 as usize > 32
+        };
+        if !run(self.process, url) {
+            run(url, "");
+        }
     }
 
     /// Allows notifications from VK only. Needs administrator rights.
@@ -112,7 +154,7 @@ fn restore(root: HKEY, policy: &str, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::{core::HSTRING, Win32::System::Registry::RegDeleteTreeW};
+    use windows::Win32::System::Registry::RegDeleteTreeW;
 
     #[test]
     fn notifications_are_matched_by_browser() {

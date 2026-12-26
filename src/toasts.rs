@@ -131,10 +131,10 @@ mod tests {
     fn leak_poll() {
         let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
         let listener = UserNotificationListener::Current().unwrap();
-        crate::leak::check("notification list", 600, || {
+        crate::leak::check("notification list", 200, crate::leak::NO_CACHE, || {
             listener.GetNotificationsAsync(NotificationKinds::Toast).unwrap().get().unwrap();
         });
-        crate::leak::check("process list", 200, || {
+        crate::leak::check("process list", 70, crate::leak::NO_CACHE, || {
             running("chrome.exe");
         });
     }

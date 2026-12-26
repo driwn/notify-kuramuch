@@ -1,20 +1,15 @@
 //! Saves the looks to BMP files, to check them without a screen.
 use crate::{
-    community,
+    canvas::Canvas,
     inbox::{Card, Key, Pose, Source},
     layout::{Rect, CAT, FLOOR, HEIGHT, WIDTH},
-    mail,
     paint::Painter,
-    settings::Settings,
     stage::Stage,
 };
-use std::{
-    ffi::c_void,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use windows::{
     core::{Error, Result},
-    Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*},
+    Win32::Foundation::E_FAIL,
 };
 
 const BACK: [u8; 4] = [150, 140, 125, 255];
@@ -31,7 +26,7 @@ impl Sheet {
     }
 
     /// Puts a part of the painter's surface over the background.
-    fn put(&mut self, p: &Painter, part: Rect, at_x: usize, at_y: usize) {
+    fn put(&mut self, p: &Canvas, part: Rect, at_x: usize, at_y: usize) {
         let px = |v: f32| (v * p.scale) as usize;
         let from = p.pixels();
         for y in 0..px(part.h).min(self.h - at_y) {
@@ -148,35 +143,37 @@ pub fn fury(path: &str, scale: f32) -> Result<()> {
     sheet.save(path)
 }
 
-pub fn settings_window(path: &str) -> Result<()> {
-    unsafe {
-        let example = Settings {
-            point: "Ленина 5".into(),
-            mail: Some(mail::Account { address: "shop@mail.ru".into(), password: String::new(), since: 0 }),
-            community: Some(community::Account { token: String::new(), owner: 0, since: 0 }),
-            ..Default::default()
-        };
-        let hwnd = crate::dialog::open(HWND::default(), example)?;
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-            DispatchMessageW(&msg);
+/// Writes the icon of the program: `--render-icon assets/kuramych.ico`.
+pub fn icon(path: &str) -> Result<()> {
+    const SIZES: [i32; 8] = [16, 20, 24, 32, 40, 48, 64, 128];
+    let look = crate::stage::Look { awake: 1.0, ..Default::default() };
+    let (mut table, mut pictures) = (Vec::new(), Vec::new());
+    for size in SIZES {
+        let canvas = crate::paint::icon(size, &look, None)?;
+        // Rows go from the bottom up, colours are not multiplied by the opacity here.
+        let mut picture: Vec<u8> = [40, size as u32, size as u32 * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        for row in canvas.pixels().chunks(size as usize * 4).rev() {
+            for p in row.chunks(4) {
+                let full = |c: u8| (c as u32 * 255).checked_div(p[3] as u32).unwrap_or(0).min(255) as u8;
+                picture.extend([full(p[0]), full(p[1]), full(p[2]), p[3]]);
+            }
         }
-        let mut r = RECT::default();
-        GetWindowRect(hwnd, &mut r)?;
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let dc = CreateCompatibleDC(HDC::default());
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = (w, -h);
-        (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount) = (1, 32);
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)?;
-        SelectObject(dc, HGDIOBJ(bmp.0));
-        // PrintWindow gives a black picture without a desktop, for example in a service session.
-        let what = PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN;
-        SendMessageW(hwnd, WM_PRINT, WPARAM(dc.0 as usize), LPARAM(what as isize));
-        let _ = GdiFlush();
-        let pixels = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
-        Sheet { w: w as usize, h: h as usize, pixels }.save(path)
+        picture.resize(picture.len() + (size as usize).div_ceil(32) * 4 * size as usize, 0); // the old one-bit mask
+        table.extend([size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
+        table.extend((picture.len() as u32).to_le_bytes());
+        table.extend((6 + 16 * SIZES.len() as u32 + pictures.len() as u32).to_le_bytes());
+        pictures.extend(picture);
     }
+    let file = [vec![0, 0, 1, 0, SIZES.len() as u8, 0], table, pictures].concat();
+    std::fs::write(path, file).map_err(|e| Error::new(E_FAIL, e.to_string()))
+}
+
+/// Every page of the setup window as a file in the given folder.
+pub fn setup(folder: &str, scale: f32) -> Result<()> {
+    for (name, c) in crate::wizard::pictures(scale)? {
+        let mut sheet = Sheet::new(c.size.0 as usize, c.size.1 as usize);
+        sheet.put(&c, Rect { x: 0.0, y: 0.0, w: crate::pages::WIDTH, h: crate::pages::HEIGHT }, 0, 0);
+        sheet.save(&format!("{folder}/{name}.bmp"))?;
+    }
+    Ok(())
 }

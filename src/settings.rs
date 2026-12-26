@@ -19,6 +19,8 @@ pub struct Settings {
     /// Watch personal VK messages through this browser.
     pub personal: bool,
     pub browser: String,
+    /// A personal message has come through this browser at least once.
+    pub proven: bool,
     pub mail: Option<mail::Account>,
     pub community: Option<community::Account>,
     /// The owner's VK page as it was typed.
@@ -34,6 +36,7 @@ impl Default for Settings {
             point: String::new(),
             personal: true,
             browser: "chrome".into(),
+            proven: false,
             mail: None,
             community: None,
             owner_page: String::new(),
@@ -60,10 +63,17 @@ fn parse(text: &str) -> Settings {
         point: line("point"),
         personal: get("personal") != Some("0"),
         browser: get("browser").unwrap_or("chrome").to_owned(),
+        proven: get("proven") == Some("1"),
         mail: get("mail")
             .filter(|a| !a.is_empty())
             .and_then(|a| Some(mail::Account { address: a.to_owned(), password: secret("mail_password")?, since: since("mail_since") })),
-        community: secret("vk_key").map(|token| community::Account { token, owner: number("vk_owner").unwrap_or(0), since: since("vk_since") }),
+        community: secret("vk_key").map(|token| community::Account {
+            token,
+            group: number("vk_group").unwrap_or(0),
+            name: line("vk_name"),
+            owner: number("vk_owner").unwrap_or(0),
+            since: since("vk_since"),
+        }),
         owner_page: line("owner_page"),
     }
 }
@@ -71,12 +81,13 @@ fn parse(text: &str) -> Settings {
 fn print(s: &Settings) -> Option<String> {
     let line = |v: &str| v.replace(['\r', '\n'], " ");
     let mut out = format!(
-        "sound={}\nsmooth={}\npoint={}\npersonal={}\nbrowser={}\nowner_page={}\n",
+        "sound={}\nsmooth={}\npoint={}\npersonal={}\nbrowser={}\nproven={}\nowner_page={}\n",
         s.sound as u8,
         s.smooth as u8,
         line(&s.point),
         s.personal as u8,
         s.browser,
+        s.proven as u8,
         line(&s.owner_page)
     );
     if let Some((x, y)) = s.corner {
@@ -86,7 +97,14 @@ fn print(s: &Settings) -> Option<String> {
         out += &format!("mail={}\nmail_password={}\nmail_since={}\n", line(&m.address), secrets::protect(&m.password)?, m.since);
     }
     if let Some(c) = &s.community {
-        out += &format!("vk_key={}\nvk_owner={}\nvk_since={}\n", secrets::protect(&c.token)?, c.owner, c.since);
+        out += &format!(
+            "vk_key={}\nvk_group={}\nvk_name={}\nvk_owner={}\nvk_since={}\n",
+            secrets::protect(&c.token)?,
+            c.group,
+            line(&c.name),
+            c.owner,
+            c.since
+        );
     }
     Some(out)
 }
@@ -101,6 +119,18 @@ fn write(name: &str, text: &str) {
     let fresh = dir.join(format!("{name}.new"));
     if let Err(e) = fs::write(&fresh, text).and_then(|_| fs::rename(&fresh, dir.join(name))) {
         log(&format!("{name} not saved: {e}"));
+    }
+}
+
+/// Puts a page next to the settings, to open it in the browser.
+pub fn write_page(name: &str, page: &[u8]) -> Option<PathBuf> {
+    let path = folder()?.join(name);
+    match fs::write(&path, page) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            log(&format!("{name} not saved: {e}"));
+            None
+        }
     }
 }
 
@@ -162,8 +192,9 @@ mod tests {
             point: "Ленина 5 = центр".into(),
             personal: false,
             browser: "yandex".into(),
+            proven: true,
             mail: Some(mail::Account { address: "shop@mail.ru".into(), password: "p=a\"s s".into(), since: 5 }),
-            community: Some(community::Account { token: "vk1.a.key".into(), owner: 12, since: 6 }),
+            community: Some(community::Account { token: "vk1.a.key".into(), group: 42, name: "Копицентр".into(), owner: 12, since: 6 }),
             owner_page: "https://vk.com/owner".into(),
         };
         let text = print(&full).unwrap();

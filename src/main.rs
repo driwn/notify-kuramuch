@@ -2,14 +2,16 @@
 #![windows_subsystem = "windows"]
 
 mod browser;
+mod canvas;
 mod community;
-mod dialog;
+mod guide;
 mod http;
 mod inbox;
 mod layout;
 #[cfg(test)]
 mod leak;
 mod mail;
+mod pages;
 mod paint;
 mod registry;
 mod render;
@@ -18,6 +20,8 @@ mod settings;
 mod stage;
 mod text;
 mod toasts;
+mod tray;
+mod wizard;
 mod worker;
 
 use inbox::{Inbox, Source};
@@ -32,18 +36,21 @@ use std::{
     sync::mpsc::{channel, Receiver, Sender},
     time::{Duration, Instant},
 };
+use tray::{Tray, WM_TRAY};
 use windows::{
     core::*,
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{Diagnostics::Debug::MessageBeep, Threading::CreateMutexW},
+        System::{Diagnostics::Debug::MessageBeep, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
 use worker::{Event, Order};
 
 const WM_EVENT: u32 = WM_APP + 1;
+/// Sent by a second copy of the program before it leaves: the user is looking for the cat.
+const WM_HELLO: u32 = WM_APP + 5;
 const DRAG_FROM: i32 = 4;
 const HAPPY: Duration = Duration::from_secs(4);
 /// Without smooth motion everything arrives in one step.
@@ -68,7 +75,7 @@ struct App {
     notes: [Option<String>; 3],
     workers: [Option<Sender<Order>>; 3],
     /// Events of threads started with older settings are ignored.
-    generation: u32,
+    generation: [u32; 3],
     events_in: Sender<(u32, Source, Event)>,
     events: Receiver<(u32, Source, Event)>,
     dismissed: String,
@@ -79,6 +86,9 @@ struct App {
     pause: u32,
     /// How long drawing one frame takes, averaged.
     frame_ms: f32,
+    tray: Tray,
+    /// Windows sends this message when the taskbar starts again.
+    taskbar: u32,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -89,49 +99,54 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 impl App {
-    /// Starts watching with the current settings. Dropped senders make old threads finish.
-    fn start(&mut self) {
-        self.generation += 1;
-        self.workers = [None, None, None];
-        self.notes = [None, None, None];
-        for source in Source::ALL {
-            self.inbox.forget(source);
-            let (orders, inbound) = channel();
-            let (out, generation, window) = (self.events_in.clone(), self.generation, self.hwnd.0 as isize);
-            let emit = move |event| {
-                if out.send((generation, source, event)).is_ok() {
-                    let _ = unsafe { PostMessageW(HWND(window as *mut c_void), WM_EVENT, WPARAM(0), LPARAM(0)) };
-                }
-            };
-            let s = &self.settings;
-            match source {
-                Source::Personal if s.personal => {
-                    let browser = browser::by_id(&s.browser);
-                    std::thread::spawn(move || toasts::watch(browser, inbound, emit));
-                }
-                Source::Community if s.community.is_some() => {
-                    let account = s.community.clone();
-                    std::thread::spawn(move || account.map(|a| community::watch(a, inbound, emit)));
-                }
-                Source::Mail if s.mail.is_some() => {
-                    let account = s.mail.clone();
-                    std::thread::spawn(move || account.map(|a| mail::watch(a, inbound, emit)));
-                }
-                _ => continue,
+    /// Starts watching a source with the current settings. The dropped sender makes the old thread finish.
+    fn start(&mut self, source: Source) {
+        let i = source as usize;
+        self.generation[i] += 1;
+        self.workers[i] = None;
+        self.notes[i] = None;
+        self.inbox.forget(source);
+        let (orders, inbound) = channel();
+        let (out, generation, window) = (self.events_in.clone(), self.generation[i], self.hwnd.0 as isize);
+        let emit = move |event| {
+            if out.send((generation, source, event)).is_ok() {
+                let _ = unsafe { PostMessageW(HWND(window as *mut c_void), WM_EVENT, WPARAM(0), LPARAM(0)) };
             }
-            self.workers[source as usize] = Some(orders);
+        };
+        let s = &self.settings;
+        match source {
+            Source::Personal if s.personal => {
+                let browser = browser::by_id(&s.browser);
+                std::thread::spawn(move || toasts::watch(browser, inbound, emit));
+            }
+            Source::Community if s.community.is_some() => {
+                let account = s.community.clone();
+                std::thread::spawn(move || account.map(|a| community::watch(a, inbound, emit)));
+            }
+            Source::Mail if s.mail.is_some() => {
+                let account = s.mail.clone();
+                std::thread::spawn(move || account.map(|a| mail::watch(a, inbound, emit)));
+            }
+            _ => return,
         }
+        self.workers[i] = Some(orders);
     }
 
-    fn take_events(&mut self) {
+    /// Returns what the setup window wants to know: when a new personal message came, changed notes.
+    fn take_events(&mut self) -> (Option<Instant>, Vec<(Source, Option<String>)>) {
+        let (mut caught, mut notes) = (None, Vec::new());
         while let Ok((generation, source, event)) = self.events.try_recv() {
-            if generation != self.generation {
+            if generation != self.generation[source as usize] {
                 continue;
             }
             match event {
                 Event::Card(card) => {
+                    caught = caught.max(Some(card.at));
+                    if !self.settings.proven {
+                        self.settings.proven = true;
+                        settings::save(&self.settings);
+                    }
                     self.inbox.add(card);
-                    dialog::caught();
                 }
                 Event::Snapshot(cards) => {
                     let had = !self.inbox.cards.is_empty();
@@ -142,12 +157,14 @@ impl App {
                     let place = &mut self.notes[source as usize];
                     if *place != note {
                         log(&format!("{source:?}: {}", note.as_deref().unwrap_or("ok")));
-                        *place = note;
+                        *place = note.clone();
+                        notes.push((source, note));
                     }
                 }
             }
         }
         self.ring();
+        (caught, notes)
     }
 
     fn after_change(&mut self, had_cards: bool) {
@@ -213,6 +230,9 @@ impl App {
 
     fn every_second(&mut self, now: Instant) {
         self.ring();
+        let note = self.note();
+        let pose = self.inbox.pose(now, note.is_some(), false);
+        self.tray.show(pose, self.inbox.cards.len(), note.as_deref());
         // Other topmost windows may have covered the cat.
         let _ = unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
         let tell = self.settings.community.as_ref().is_some_and(|c| c.owner != 0);
@@ -308,9 +328,15 @@ impl App {
     }
 
     fn apply(&mut self, new: Settings) {
-        self.settings = Settings { corner: self.settings.corner, sound: self.settings.sound, smooth: self.settings.smooth, ..new };
+        let corner = self.settings.corner;
+        let proven = new.proven || (self.settings.proven && self.settings.browser == new.browser);
+        let old = std::mem::replace(&mut self.settings, Settings { corner, proven, ..new });
         settings::save(&self.settings);
-        self.start();
+        let s = &self.settings;
+        let changed = [(s.personal, &s.browser) != (old.personal, &old.browser), s.community != old.community, s.mail != old.mail];
+        for source in Source::ALL.into_iter().filter(|s| changed[*s as usize]) {
+            self.start(source);
+        }
     }
 }
 
@@ -338,11 +364,17 @@ fn default_corner() -> (i32, i32) {
 }
 
 fn open_settings(hwnd: HWND) {
-    if let Some(s) = with_app(|a| a.settings.clone()) {
-        if let Err(e) = dialog::open(hwnd, s) {
+    if let Some((s, notes)) = with_app(|a| (a.settings.clone(), a.notes.clone())) {
+        if let Err(e) = wizard::open(hwnd, s, notes) {
             log(&format!("settings window: {e}"));
         }
     }
+}
+
+/// The icon built into the exe.
+fn app_icon() -> HICON {
+    const NUMBER: usize = 1; // set in build.rs
+    unsafe { GetModuleHandleW(None).and_then(|m| LoadIconW(m, PCWSTR(NUMBER as *const u16))) }.unwrap_or_default()
 }
 
 /// The menu runs its own message loop, so the app must not be borrowed while it is open.
@@ -352,6 +384,8 @@ fn menu(hwnd: HWND) -> Result<()> {
     const SMOOTH: usize = 3;
     const AUTOSTART: usize = 4;
     const EXIT: usize = 5;
+    const GUIDE: usize = 6;
+    const HOME: usize = 7;
     let (sound, smooth) = with_app(|a| (a.settings.sound, a.settings.smooth)).unwrap_or((true, true));
     let auto = settings::autostart();
     let mark = |on| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -361,6 +395,9 @@ fn menu(hwnd: HWND) -> Result<()> {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("Мистер Курамыч"))?;
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(m, MF_STRING, SETTINGS, w!("Настройки…"))?;
+        AppendMenuW(m, MF_STRING, GUIDE, w!("Инструкция"))?;
+        AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
+        AppendMenuW(m, MF_STRING, HOME, w!("Вернуть кота в угол экрана"))?;
         AppendMenuW(m, mark(sound), SOUND, w!("Звук"))?;
         AppendMenuW(m, mark(smooth), SMOOTH, w!("Плавная анимация"))?;
         AppendMenuW(m, mark(auto), AUTOSTART, w!("Запускать вместе с Windows"))?;
@@ -379,6 +416,17 @@ fn menu(hwnd: HWND) -> Result<()> {
                 *flag = !*flag;
                 settings::save(&a.settings);
             });
+            if let Some((sound, smooth)) = with_app(|a| (a.settings.sound, a.settings.smooth)) {
+                wizard::sync(sound, smooth);
+            }
+        }
+        GUIDE => guide::open(),
+        HOME => {
+            with_app(|a| {
+                a.place(default_corner());
+                a.settings.corner = None;
+                settings::save(&a.settings);
+            });
         }
         AUTOSTART => settings::set_autostart(!auto),
         EXIT => unsafe { PostQuitMessage(0) },
@@ -393,9 +441,25 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             with_app(App::tick);
         }
         WM_EVENT => {
-            with_app(App::take_events);
+            // The setup window is told outside of the borrow: it redraws itself at once.
+            if let Some((caught, notes)) = with_app(App::take_events) {
+                if let Some(at) = caught {
+                    wizard::caught(at);
+                }
+                notes.into_iter().for_each(|(source, note)| wizard::note(source, note));
+            }
         }
-        dialog::WM_SETTINGS => {
+        WM_TRAY => match lp.0 as u32 & 0xFFFF {
+            WM_LBUTTONUP => open_settings(hwnd),
+            WM_RBUTTONUP => {
+                if let Err(e) = menu(hwnd) {
+                    log(&format!("menu: {e}"));
+                }
+            }
+            _ => {}
+        },
+        WM_HELLO => open_settings(hwnd),
+        wizard::WM_SETTINGS => {
             let new = *unsafe { Box::from_raw(lp.0 as *mut Settings) };
             with_app(|a| a.apply(new));
         }
@@ -423,7 +487,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             with_app(|a| a.place(a.corner));
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => {
+            with_app(|a| {
+                if msg == a.taskbar {
+                    a.tray.forget();
+                }
+            });
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
     }
     LRESULT(0)
 }
@@ -431,15 +502,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 fn run() -> Result<()> {
     unsafe {
         let _single = CreateMutexW(None, true, w!("KotikNotifier"))?;
+        let class = w!("Kotik");
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(first) = FindWindowW(class, PCWSTR::null()) {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(first, WM_HELLO, WPARAM(0), LPARAM(0));
+            }
             return Ok(());
         }
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-        let class = w!("Kotik");
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
             lpszClassName: class,
+            hIcon: app_icon(),
             hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW)?,
             ..Default::default()
         });
@@ -452,7 +527,7 @@ fn run() -> Result<()> {
         }
         let saved = settings::load();
         let first_run = saved.is_none();
-        let settings = saved.unwrap_or_default();
+        let settings = saved.unwrap_or_else(|| Settings { browser: browser::default().id.into(), ..Default::default() });
         let (events_in, events) = channel();
         let now = Instant::now();
         let mut app = App {
@@ -465,7 +540,7 @@ fn run() -> Result<()> {
             press: None,
             notes: [None, None, None],
             workers: [None, None, None],
-            generation: 0,
+            generation: [0; 3],
             events_in,
             events,
             dismissed: settings::load_dismissed(),
@@ -475,11 +550,13 @@ fn run() -> Result<()> {
             last_second: now,
             pause: 0,
             frame_ms: 0.0,
+            tray: Tray::new(hwnd),
+            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         app.inbox.load_dismissed(&app.dismissed);
         app.tick();
         app.place(app.corner);
-        app.start();
+        Source::ALL.into_iter().for_each(|s| app.start(s));
         APP.with(|a| *a.borrow_mut() = Some(app));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if first_run {
@@ -488,7 +565,7 @@ fn run() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
-            if dialog::window().is_some_and(|d| IsDialogMessageW(d, &msg).as_bool()) {
+            if wizard::window().is_some_and(|d| IsDialogMessageW(d, &msg).as_bool()) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -511,7 +588,8 @@ fn main() {
         "--render" => render::scenes(arg(1), arg(2).parse().unwrap_or(1.0)),
         "--render-motion" => render::motion(arg(1), arg(2).parse().unwrap_or(1.0)),
         "--render-fury" => render::fury(arg(1), arg(2).parse().unwrap_or(1.0)),
-        "--render-settings" => render::settings_window(arg(1)),
+        "--render-icon" => render::icon(arg(1)),
+        "--render-setup" => render::setup(arg(1), arg(2).parse().unwrap_or(1.0)),
         _ => run(),
     };
     if let Err(e) = result {

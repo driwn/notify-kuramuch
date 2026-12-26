@@ -1,25 +1,22 @@
-//! Drawing. Direct2D in software mode: colour emoji for about 4 MB, the GPU mode takes about 30 MB.
+//! What is drawn: the cards and Mister Kuramych himself.
 use crate::{
+    canvas::{Canvas, Font, Rgb, STILL},
     inbox::{ago, Card, Source},
     layout::*,
     stage::{Look, Stage},
 };
-use std::{cell::Cell, ffi::c_void, mem::size_of, time::Instant};
+use std::{ops::Deref, time::Instant};
 use windows::{
     core::*,
     Foundation::Numerics::Matrix3x2,
-    Win32::{
-        Foundation::*,
-        Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dxgi::Common::*, Gdi::*},
-    },
+    Win32::Graphics::DirectWrite::{DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING},
 };
 
-type Rgb = u32;
-const PAPER: Rgb = 0xFFFDF8;
-const EDGE: Rgb = 0xD9D2C7;
-const INK: Rgb = 0x2B2624;
-const GREY: Rgb = 0x8A817A;
-const WARN: Rgb = 0xFFE9B8;
+pub const PAPER: Rgb = 0xFFFDF8;
+pub const EDGE: Rgb = 0xD9D2C7;
+pub const INK: Rgb = 0x2B2624;
+pub const GREY: Rgb = 0x8A817A;
+pub const WARN: Rgb = 0xFFE9B8;
 const FUR: Rgb = 0xEBA45C;
 const DARK: Rgb = 0xB87238;
 const WHITE: Rgb = 0xFFF9F0;
@@ -28,21 +25,20 @@ const OUTLINE: Rgb = 0x8A6A52;
 const OLIVE: Rgb = 0x7C8848;
 const PINK: Rgb = 0xEE9C93;
 
+/// The picture of the cat's window.
 pub struct Painter {
-    factory: ID2D1Factory,
-    target: ID2D1DCRenderTarget,
-    round: ID2D1StrokeStyle,
-    title: IDWriteTextFormat,
-    body: IDWriteTextFormat,
-    small: IDWriteTextFormat,
-    right: IDWriteTextFormat,
-    pub dc: HDC,
-    bits: *mut u8,
-    /// Opacity of everything drawn at the moment.
-    alpha: Cell<f32>,
-    pub scale: f32,
-    /// Surface size in real pixels.
-    pub size: (i32, i32),
+    canvas: Canvas,
+    title: Font,
+    body: Font,
+    small: Font,
+    right: Font,
+}
+
+impl Deref for Painter {
+    type Target = Canvas;
+    fn deref(&self) -> &Canvas {
+        &self.canvas
+    }
 }
 
 fn source_color(s: Source) -> Rgb {
@@ -53,113 +49,25 @@ fn source_color(s: Source) -> Rgb {
     }
 }
 
-fn pt(x: f32, y: f32) -> D2D_POINT_2F {
-    D2D_POINT_2F { x, y }
-}
-
 impl Painter {
     pub fn new(scale: f32) -> Result<Self> {
-        let size = ((WIDTH * scale).ceil() as i32, (HEIGHT * scale).ceil() as i32);
+        let canvas = Canvas::new(WIDTH, HEIGHT, scale)?;
+        let (small, right) = (canvas.font(false, 11.5, true)?, canvas.font(false, 11.5, false)?);
         unsafe {
-            let dc = CreateCompatibleDC(HDC::default());
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: size.0,
-                    biHeight: -size.1,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)?;
-            SelectObject(dc, HGDIOBJ(bmp.0));
-
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0 * scale,
-                dpiY: 96.0 * scale,
-                ..Default::default()
-            })?;
-            let round = factory.CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES {
-                    startCap: D2D1_CAP_STYLE_ROUND,
-                    endCap: D2D1_CAP_STYLE_ROUND,
-                    lineJoin: D2D1_LINE_JOIN_ROUND,
-                    miterLimit: 1.0,
-                    ..Default::default()
-                },
-                None,
-            )?;
-            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font = |weight, px: f32, wrap: bool| -> Result<IDWriteTextFormat> {
-                let f =
-                    write.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("ru-ru"))?;
-                if !wrap {
-                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                }
-                let dots = write.CreateEllipsisTrimmingSign(&f)?;
-                f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &dots)?;
-                Ok(f)
-            };
-            let small = font(DWRITE_FONT_WEIGHT_NORMAL, 11.5, true)?;
             small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let right = font(DWRITE_FONT_WEIGHT_NORMAL, 11.5, false)?;
             right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            Ok(Self {
-                title: font(DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0, false)?,
-                body: font(DWRITE_FONT_WEIGHT_NORMAL, 13.0, true)?,
-                small,
-                right,
-                factory,
-                target,
-                round,
-                dc,
-                bits: bits as *mut u8,
-                alpha: Cell::new(1.0),
-                scale,
-                size,
-            })
         }
-    }
-
-    /// Premultiplied BGRA rows of the whole surface.
-    pub fn pixels(&self) -> &[u8] {
-        unsafe {
-            let _ = GdiFlush();
-            std::slice::from_raw_parts(self.bits, (self.size.0 * self.size.1 * 4) as usize)
-        }
+        Ok(Self { title: canvas.font(true, 14.0, false)?, body: canvas.font(false, 13.0, true)?, small, right, canvas })
     }
 
     /// Draws the stage. With `cat_only` the rows are left as they are: that is most frames.
     pub fn paint(&self, s: &Stage, now: Instant, cat_only: bool) -> Result<()> {
-        let t = &self.target;
-        unsafe {
-            t.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.size.0, bottom: self.size.1 })?;
-            t.BeginDraw();
-            t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if cat_only {
-                let r = s.cat_area();
-                let clip = D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
-                t.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        self.draw(cat_only.then(|| s.cat_area()), || {
+            if !cat_only {
+                self.rows(s, now)?;
             }
-            t.Clear(Some(&D2D1_COLOR_F::default()));
-        }
-        if !cat_only {
-            self.rows(s, now)?;
-        }
-        Cat { p: self, s, x: CAT.x, y: CAT.y }.draw()?;
-        self.alpha.set(1.0);
-        unsafe {
-            if cat_only {
-                t.PopAxisAlignedClip();
-            }
-            t.EndDraw(None, None)
-        }
+            Cat { p: self, s, x: CAT.x, y: CAT.y }.draw()
+        })
     }
 
     fn rows(&self, s: &Stage, now: Instant) -> Result<()> {
@@ -171,13 +79,13 @@ impl Painter {
         self.alpha.set(1.0);
         let places = layout(s.more + if s.more > 0 { MAX_CARDS } else { 0 }, s.note_shown > 0.5);
         if let Some(r) = &places.more {
-            self.panel(r, 10.0, PAPER)?;
+            self.panel(r, 10.0, PAPER, EDGE, 1.0)?;
             self.text(&format!("Ещё {}", s.more), &self.small, Rect { x: r.x + 14.0, w: r.w - 28.0, ..*r }, GREY)?;
         }
         if s.note_shown > 0.0 {
             self.alpha.set(s.note_shown);
             if let Some(r) = layout(0, true).note {
-                self.panel(&r, 12.0, WARN)?;
+                self.panel(&r, 12.0, WARN, EDGE, 1.0)?;
                 self.text(&s.note, &self.small, Rect { x: r.x + 14.0, w: r.w - 28.0, ..r }, INK)?;
             }
         }
@@ -185,13 +93,9 @@ impl Painter {
         Ok(())
     }
 
-    fn transform(&self, m: Matrix3x2) {
-        unsafe { self.target.SetTransform(&m) };
-    }
-
     fn card(&self, r: &Rect, c: &Card, now: Instant) -> Result<()> {
-        self.panel(r, 12.0, PAPER)?;
-        self.fill_round(&Rect { x: r.x + 7.0, y: r.y + 12.0, w: 4.0, h: r.h - 24.0 }, 2.0, source_color(c.key.source))?;
+        self.panel(r, 12.0, PAPER, EDGE, 1.0)?;
+        self.fill(&Rect { x: r.x + 7.0, y: r.y + 12.0, w: 4.0, h: r.h - 24.0 }, 2.0, source_color(c.key.source))?;
         let title = if c.title.is_empty() { "Новое сообщение" } else { &c.title };
         self.text(title, &self.title, Rect { x: r.x + 19.0, y: r.y + 6.0, w: r.w - 146.0, h: 20.0 }, INK)?;
         let when = format!("{} · {}", c.key.source.label(), ago(now.saturating_duration_since(c.at)));
@@ -202,43 +106,7 @@ impl Painter {
         self.line((cx - k, cy - k), (cx + k, cy + k), 1.6, GREY)?;
         self.line((cx - k, cy + k), (cx + k, cy - k), 1.6, GREY)
     }
-
-    fn brush(&self, c: Rgb) -> Result<ID2D1SolidColorBrush> {
-        let part = |shift: u32| (c >> shift & 255) as f32 / 255.0;
-        unsafe { self.target.CreateSolidColorBrush(&D2D1_COLOR_F { r: part(16), g: part(8), b: part(0), a: self.alpha.get() }, None) }
-    }
-
-    fn rounded(r: &Rect, radius: f32) -> D2D1_ROUNDED_RECT {
-        let rect = D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
-        D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
-    }
-
-    fn fill_round(&self, r: &Rect, radius: f32, c: Rgb) -> Result<()> {
-        unsafe { self.target.FillRoundedRectangle(&Self::rounded(r, radius), &self.brush(c)?) };
-        Ok(())
-    }
-
-    fn panel(&self, r: &Rect, radius: f32, c: Rgb) -> Result<()> {
-        self.fill_round(r, radius, c)?;
-        unsafe { self.target.DrawRoundedRectangle(&Self::rounded(r, radius), &self.brush(EDGE)?, 1.0, &self.round) };
-        Ok(())
-    }
-
-    fn text(&self, s: &str, f: &IDWriteTextFormat, r: Rect, c: Rgb) -> Result<()> {
-        let u: Vec<u16> = s.encode_utf16().collect();
-        let rect = D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
-        let options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP;
-        unsafe { self.target.DrawText(&u, f, &rect, &self.brush(c)?, options, DWRITE_MEASURING_MODE_NATURAL) };
-        Ok(())
-    }
-
-    fn line(&self, a: (f32, f32), b: (f32, f32), w: f32, c: Rgb) -> Result<()> {
-        unsafe { self.target.DrawLine(pt(a.0, a.1), pt(b.0, b.1), &self.brush(c)?, w, &self.round) };
-        Ok(())
-    }
 }
-
-const STILL: Matrix3x2 = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
 
 /// Stretch and turn around a point, then shift.
 fn around(x: f32, y: f32, (sx, sy): (f32, f32), degrees: f32, (dx, dy): (f32, f32)) -> Matrix3x2 {
@@ -274,11 +142,11 @@ fn mix_color(a: Rgb, b: Rgb, t: f32) -> Rgb {
 
 /// Mister Kuramych, drawn after his photo: white chest and muzzle, ginger cap with a white blaze,
 /// tall ears, olive eyes, striped tail. Lives in his own box, CAT_W by CAT_H.
-struct Cat<'a> {
-    p: &'a Painter,
-    s: &'a Stage,
-    x: f32,
-    y: f32,
+pub struct Cat<'a> {
+    pub p: &'a Canvas,
+    pub s: &'a Stage,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// Outline width. He is mostly white and would vanish on a white window without it.
@@ -289,45 +157,20 @@ const GROUND: f32 = 118.5;
 
 impl Cat<'_> {
     fn oval(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: Rgb) -> Result<()> {
-        let e = D2D1_ELLIPSE { point: pt(self.x + cx, self.y + cy), radiusX: rx, radiusY: ry };
-        unsafe { self.p.target.FillEllipse(&e, &self.p.brush(c)?) };
-        Ok(())
+        self.p.oval(self.x + cx, self.y + cy, rx, ry, c)
     }
 
     fn line(&self, a: (f32, f32), b: (f32, f32), w: f32, c: Rgb) -> Result<()> {
         self.p.line((self.x + a.0, self.y + a.1), (self.x + b.0, self.y + b.1), w, c)
     }
 
-    /// Filled polygon; `round` is how wide its rounded border is.
     fn shape(&self, points: &[(f32, f32)], round: f32, c: Rgb) -> Result<()> {
-        unsafe {
-            let g = self.p.factory.CreatePathGeometry()?;
-            let s = g.Open()?;
-            s.BeginFigure(pt(self.x + points[0].0, self.y + points[0].1), D2D1_FIGURE_BEGIN_FILLED);
-            for q in &points[1..] {
-                s.AddLine(pt(self.x + q.0, self.y + q.1));
-            }
-            s.EndFigure(D2D1_FIGURE_END_CLOSED);
-            s.Close()?;
-            let b = self.p.brush(c)?;
-            self.p.target.FillGeometry(&g, &b, None);
-            self.p.target.DrawGeometry(&g, &b, round, &self.p.round);
-        }
-        Ok(())
+        let moved: Vec<_> = points.iter().map(|q| (self.x + q.0, self.y + q.1)).collect();
+        self.p.shape(&moved, round, c)
     }
 
     fn curve(&self, q: [(f32, f32); 4], w: f32, c: Rgb) -> Result<()> {
-        let at = |i: usize| pt(self.x + q[i].0, self.y + q[i].1);
-        unsafe {
-            let g = self.p.factory.CreatePathGeometry()?;
-            let s = g.Open()?;
-            s.BeginFigure(at(0), D2D1_FIGURE_BEGIN_HOLLOW);
-            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(1), point2: at(2), point3: at(3) });
-            s.EndFigure(D2D1_FIGURE_END_OPEN);
-            s.Close()?;
-            self.p.target.DrawGeometry(&g, &self.p.brush(c)?, w, &self.p.round);
-        }
-        Ok(())
+        self.p.curve(q.map(|q| (self.x + q.0, self.y + q.1)), w, c)
     }
 
     fn tail(&self, q: [(f32, f32); 4], fur: Rgb, dark: Rgb) -> Result<()> {
@@ -368,7 +211,7 @@ impl Cat<'_> {
     }
 
     /// Asleep and sitting are two drawings: one stretches, the other rises from a crouch.
-    fn draw(&self) -> Result<()> {
+    pub fn draw(&self) -> Result<()> {
         let (s, look) = (self.s, &self.s.look);
         let (x, y) = (self.x + MID, self.y + GROUND);
         if look.awake < 0.4 {
@@ -702,6 +545,25 @@ impl Cat<'_> {
     }
 }
 
+/// His face as an icon of the given size in pixels, with a dot in the corner when there is news.
+pub fn icon(pixels: i32, look: &Look, dot: Option<Rgb>) -> Result<Canvas> {
+    const BOX: f32 = 76.0;
+    let p = Canvas::new(BOX, BOX, pixels as f32 / BOX)?;
+    p.draw(None, || {
+        Cat { p: &p, s: &Stage::default(), x: BOX / 2.0 - MID, y: -1.0 }.head(
+            look,
+            mix_color(FUR, 0xE8743F, look.anger),
+            mix_color(DARK, 0xA8431F, look.anger),
+        )?;
+        if let Some(c) = dot {
+            p.oval(BOX - 17.0, BOX - 17.0, 17.0, 17.0, 0xFFFFFF)?;
+            p.oval(BOX - 17.0, BOX - 17.0, 13.0, 13.0, c)?;
+        }
+        Ok(())
+    })?;
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,22 +590,39 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
-    fn leak_paint() {
+    /// Paints frames as the program does: mostly the cat alone, everything now and then.
+    fn leak(name: &str, cards: bool, pose: Pose, note: Option<&str>, full_every: u32, times: u32) {
         let p = Painter::new(1.0).unwrap();
         let now = Instant::now();
         let text = |s: &str| s.to_string();
         let key = Key { source: Source::Mail, id: 1 };
-        let cards = [Card {
+        let card = Card {
             key, version: 0, title: text("Анна 😀"), body: text("Добрый день ❤️"), at: now, url: text(""), alerted: false
-        }];
-        for (name, cards, pose, cat_only) in [("card", &cards[..], Pose::Fury, false), ("asleep", &cards[..0], Pose::Sleep, true)] {
-            let mut s = Stage::default();
-            crate::leak::check(&format!("paint {name}"), 1000, || {
-                s.advance(0.03, cards, None, pose);
-                p.paint(&s, now, cat_only).unwrap();
-            });
-        }
+        };
+        let cards = if cards { vec![card] } else { Vec::new() };
+        let (mut s, mut frame) = (Stage::default(), 0u32);
+        crate::leak::check(&format!("paint {name}"), times, crate::leak::DRAWING_CACHE, || {
+            frame = frame.wrapping_add(1);
+            s.advance(0.03, &cards, note, pose);
+            p.paint(&s, now, frame % full_every != 0 && !s.rows_moving).unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
+    fn leak_card() {
+        leak("card", true, Pose::Fury, None, 1, 1000);
+    }
+
+    #[test]
+    #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
+    fn leak_asleep() {
+        leak("asleep", false, Pose::Sleep, None, 80, 4000);
+    }
+
+    #[test]
+    #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
+    fn leak_blind() {
+        leak("blind", false, Pose::Blind, Some("Chrome закрыт, личку VK не вижу"), 160, 4000);
     }
 }
