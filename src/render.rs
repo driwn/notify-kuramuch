@@ -122,7 +122,7 @@ pub fn motion(path: &str, scale: f32) -> Result<()> {
         for i in 0..FRAMES {
             p.paint(&s, Instant::now(), i % 2 == 1)?; // both ways of painting must look the same
             sheet.put(&p, CAT, i * w, row * (h + 6));
-            (0..3).for_each(|_| s.advance(0.0156, &[], None, to));
+            s.advance(0.2, &[], None, to);
         }
     }
     sheet.save(path)
@@ -141,7 +141,7 @@ pub fn fury(path: &str, scale: f32) -> Result<()> {
         p.paint(&s, Instant::now(), i > 0)?;
         sheet.put(&p, FLOOR, i % COLUMNS * (w + 6), i / COLUMNS * (h + 6));
         let pose = if i < 19 { Pose::Fury } else { Pose::Happy };
-        (0..if !(4..19).contains(&i) { 6 } else { 9 }).for_each(|_| s.advance(0.0156, &[], None, pose));
+        s.advance(0.2, &[], None, pose);
     }
     sheet.save(path)
 }
@@ -149,10 +149,9 @@ pub fn fury(path: &str, scale: f32) -> Result<()> {
 /// Writes the icon of the program: `--render-icon assets/kuramych.ico`.
 pub fn icon(path: &str) -> Result<()> {
     const SIZES: [i32; 8] = [16, 20, 24, 32, 40, 48, 64, 128];
-    let look = crate::stage::Look { awake: 1.0, ..Default::default() };
     let (mut table, mut pictures) = (Vec::new(), Vec::new());
     for size in SIZES {
-        let canvas = crate::paint::icon(size, &look, None)?;
+        let canvas = crate::paint::icon(size, Pose::Awake, None)?;
         // Rows go from the bottom up, colours are not multiplied by the opacity here.
         let mut picture: Vec<u8> = [40, size as u32, size as u32 * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         for row in canvas.pixels().chunks(size as usize * 4).rev() {

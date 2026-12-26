@@ -183,6 +183,16 @@ impl Canvas {
         Ok(())
     }
 
+    /// Filled, without softened edges.
+    pub fn block(&self, r: &Rect, c: Rgb) -> Result<()> {
+        unsafe {
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.target.FillRectangle(&edges(r), self.brush(c));
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        Ok(())
+    }
+
     /// Filled, with a thin border.
     pub fn panel(&self, r: &Rect, radius: f32, c: Rgb, border: Rgb, width: f32) -> Result<()> {
         self.fill(r, radius, c)?;
@@ -219,6 +229,24 @@ impl Canvas {
         Ok(())
     }
 
+    /// Puts ready pixels, premultiplied BGRA, into the rectangle.
+    pub fn picture(&self, r: &Rect, (w, h): (usize, usize), pixels: &[u8]) -> Result<()> {
+        let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+        let about = D2D1_BITMAP_PROPERTIES { pixelFormat: format, dpiX: 96.0, dpiY: 96.0 };
+        assert_eq!(pixels.len(), w * h * 4);
+        unsafe {
+            let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+            let b = self.target.CreateBitmap(size, Some(pixels.as_ptr().cast()), w as u32 * 4, &about)?;
+            self.target.DrawBitmap(&b, Some(&edges(r)), self.alpha.get(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        Ok(())
+    }
+
+    /// How many real pixels one unit takes now.
+    pub fn density(&self) -> f32 {
+        self.scale * self.base.get().M11
+    }
+
     /// Filled polygon; `round` is how wide its rounded border is.
     pub fn shape(&self, points: &[(f32, f32)], round: f32, c: Rgb) -> Result<()> {
         unsafe {
@@ -233,21 +261,6 @@ impl Canvas {
             let b = self.brush(c);
             self.target.FillGeometry(&g, b, None);
             self.target.DrawGeometry(&g, b, round, &self.round);
-        }
-        Ok(())
-    }
-
-    /// A Bezier curve.
-    pub fn curve(&self, q: [(f32, f32); 4], w: f32, c: Rgb) -> Result<()> {
-        let at = |i: usize| pt(q[i].0, q[i].1);
-        unsafe {
-            let g = self.factory.CreatePathGeometry()?;
-            let s = g.Open()?;
-            s.BeginFigure(at(0), D2D1_FIGURE_BEGIN_HOLLOW);
-            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(1), point2: at(2), point3: at(3) });
-            s.EndFigure(D2D1_FIGURE_END_OPEN);
-            s.Close()?;
-            self.target.DrawGeometry(&g, self.brush(c), w, &self.round);
         }
         Ok(())
     }

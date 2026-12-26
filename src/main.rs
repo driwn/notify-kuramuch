@@ -19,6 +19,7 @@ mod render;
 mod report;
 mod secrets;
 mod settings;
+mod sprite;
 mod stage;
 mod telegram;
 mod text;
@@ -119,8 +120,6 @@ struct App {
     pause: u32,
     /// Memory last written to the log, in MB, and whether the setup window was open then.
     memory: (i64, bool),
-    /// How long drawing one frame takes, averaged.
-    frame_ms: f32,
     tray: Tray,
     /// Windows sends this message when the taskbar starts again.
     taskbar: u32,
@@ -269,7 +268,7 @@ impl App {
         let note = self.note();
         let happy = self.happy_until.is_some_and(|t| now < t);
         let pose = self.inbox.pose(now, self.is_blind(), happy);
-        let dt = if self.settings.smooth { dt.min(0.1) } else { STEP };
+        let dt = if self.settings.smooth { dt.min(0.25) } else { STEP };
         self.stage.advance(dt, &self.inbox.cards, note.as_deref(), pose);
 
         // Minutes on the cards change by themselves, so they are redrawn from time to time.
@@ -283,8 +282,7 @@ impl App {
             log(&format!("draw: {e}"));
             self.last_full = None;
         }
-        self.frame_ms += (now.elapsed().as_secs_f32() * 1000.0 - self.frame_ms) * 0.05;
-        let pause = if self.settings.smooth { self.stage.pause(self.frame_ms) } else { 1000 };
+        let pause = if self.settings.smooth { self.stage.pause() } else { 1000 };
 
         if pause != self.pause {
             self.pause = pause;
@@ -530,7 +528,7 @@ fn menu(hwnd: HWND) -> Result<()> {
             });
         }
         AUTOSTART => settings::set_autostart(!auto),
-        EXIT => unsafe { PostQuitMessage(0) },
+        EXIT => close(),
         _ => {}
     }
     Ok(())
@@ -590,7 +588,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_DISPLAYCHANGE => {
             with_app(|a| a.place(a.corner));
         }
-        WM_ENDSESSION if wp.0 != 0 => log("Windows is closing"),
+        WM_CLOSE => close(),
+        WM_ENDSESSION if wp.0 != 0 => {
+            crash::closing();
+            log("Windows is closing");
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         _ => {
             with_app(|a| {
@@ -662,7 +664,6 @@ fn run() -> Result<()> {
             last_second: now,
             pause: 0,
             memory: (0, false),
-            frame_ms: 0.0,
             tray: Tray::new(hwnd),
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
@@ -686,7 +687,13 @@ fn run() -> Result<()> {
         }
     }
     log("exit");
-    Ok(())
+    crash::leave()
+}
+
+/// The only way out: the menu, Alt+F4 and the task manager all come here.
+fn close() {
+    crash::closing();
+    unsafe { PostQuitMessage(0) };
 }
 
 fn main() {

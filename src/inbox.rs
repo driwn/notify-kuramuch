@@ -56,8 +56,9 @@ pub struct Card {
     pub by_hand: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Pose {
+    #[default]
     Sleep,
     Awake,
     Nervous,

@@ -35,6 +35,8 @@ const LAST_WORDS: &str = "crash.txt";
 const HISTORY: &str = "crashes.txt";
 /// Exists until somebody has copied the report.
 const UNSEEN: &str = "crash-new.txt";
+/// Exists from the moment he is closed on purpose until the next start.
+const CLOSING: &str = "closing.txt";
 const KEPT: usize = 5;
 /// After so many crashes within so many seconds starting again makes no sense.
 const TOO_OFTEN: (usize, i64) = (3, 600);
@@ -185,10 +187,24 @@ pub fn start() {
     let _ = STARTED.set(Instant::now());
     settings::log(&format!("start {VERSION}"));
     settings::remove(LAST_WORDS);
+    settings::remove(CLOSING);
     let guard = std::env::current_exe().and_then(|exe| Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn());
     if let Err(e) = guard {
         settings::log(&format!("no guard: {e}"));
     }
+}
+
+/// He was closed on purpose: whatever happens from now on, the guard must not start him again.
+pub fn closing() {
+    settings::write(CLOSING, "");
+}
+
+/// The end without the last steps of libraries: threads still at work may crash in them.
+pub fn leave() -> ! {
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
 }
 
 /// For how long the cat has been running, None in other processes.
@@ -264,6 +280,10 @@ fn outlive(id: u32) -> bool {
         return false;
     }
     let words = settings::read(LAST_WORDS).unwrap_or_default();
+    if settings::path(CLOSING).is_some_and(|p| p.exists()) {
+        settings::log(&format!("crash {code:08X} while closing, not started again: {words}"));
+        return false;
+    }
     let crash = Crash { at: unix_now(), version: VERSION.into(), lived: born.elapsed().as_secs() as i64, code, words };
     settings::log(&format!("crash {code:08X}"));
     let mut list = history();
@@ -330,6 +350,12 @@ mod tests {
                 assert!(unseen() && history()[0].code == 0xC000_0409);
                 seen();
                 assert!(!unseen());
+                // The same end after a deliberate close is nobody's business.
+                closing();
+                let mut child = Command::new("cmd").args(["/c", "ping -n 2 127.0.0.1 >nul & exit -1073740791"]).spawn().unwrap();
+                assert!(!outlive(child.id()));
+                child.wait().unwrap();
+                assert!(!unseen() && history().len() == 1);
             }
             _ => panic!("inside `Анна Петрова`"),
         }
