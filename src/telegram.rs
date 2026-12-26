@@ -84,7 +84,7 @@ pub fn check(api: &impl Api) -> Res<String> {
     let me = api.call("getMe", &[])?;
     let bot = me["username"].as_str().unwrap_or("").to_owned();
     if me["can_connect_to_business"] != true {
-        return Err(Fail::slow(format!("у бота @{bot} не включён Business Mode")));
+        return Err(Fail::slow(format!("у бота @{bot} не включён Secretary Mode")));
     }
     updates(api, 0)?;
     Ok(bot)

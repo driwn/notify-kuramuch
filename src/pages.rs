@@ -506,14 +506,14 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             } else {
                 f.title("Telegram", "Следить за Telegram", Source::Telegram, s.telegram.on);
             }
-            f.choices(vec![("По уведомлениям", Act::ByBot(false), !v.by_bot), ("Через бота", Act::ByBot(true), v.by_bot)], &width);
+            f.choices(vec![("Через бота", Act::ByBot(true), v.by_bot), ("По уведомлениям", Act::ByBot(false), !v.by_bot)], &width);
             if v.by_bot {
                 f.step(
                     "Откройте в Telegram бота BotFather и отправьте ему /newbot. Придумайте имя и адрес нового бота.",
                     Some(("Открыть BotFather", Act::Open(Link::BotFather))),
                 );
-                f.step("Отправьте /mybots, выберите своего бота, потом «Bot Settings» → «Business Mode» или «Secretary Mode» и включите.", None);
-                f.step("В Telegram: «Настройки» → «Автоматизация чатов». Впишите адрес бота и добавьте. Право отвечать давать не нужно.", None);
+                f.step("Отправьте /mybots, выберите своего бота, потом «Bot Settings» → «Secretary Mode» и включите.", None);
+                f.step("В Telegram: «Настройки» → три точки вверху → «Изменить профиль» → «Автоматизация чатов». Впишите адрес бота и добавьте. Право отвечать давать не нужно.", None);
                 f.step("Скопируйте ключ, который прислал BotFather, и вставьте сюда.", None);
                 f.edit(Field::BotKey, "ключ бота, например 123456:ABC…", true);
                 f.button("Подключить бота", Act::ConnectBot, Face::Main, 190.0);
@@ -666,7 +666,11 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
         }
         Page::HelpTelegram => {
             f.text("Telegram", Style::Head, 10.0);
-            f.answer("По уведомлениям или через бота?", "Начните с уведомлений, это проще. Бот нужен, чтобы карточка уходила сама после ответа.");
+            f.answer(
+                "Нет пункта «Автоматизация чатов»",
+                "Обновите Telegram. Или добавьте бота с телефона, это делают один раз. Android: «Настройки» → «Аккаунт». iPhone: «Настройки» → «Изм.».",
+            );
+            f.answer("Через бота или по уведомлениям?", "Лучше через бота. Уведомления теряются, и ответа по ним не видно.");
             f.answer(
                 "Как создать бота?",
                 "На /newbot BotFather спросит имя, потом адрес: он должен кончаться на bot. В ответ придёт ключ. Для каждой точки нужен свой бот.",

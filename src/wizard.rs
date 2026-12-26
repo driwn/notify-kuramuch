@@ -377,7 +377,7 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; Source::COUNT], he
         let wizard = Wizard {
             hwnd,
             owner,
-            by_bot: s.bot.is_some(),
+            by_bot: s.bot.is_some() || !s.telegram.on,
             s,
             page,
             fonts: Fonts::new(&canvas)?,
@@ -911,7 +911,10 @@ mod tests {
         act(Act::ConnectCommunity);
         assert!(speech().contains("ключа"), "{}", speech());
         act(Act::Go(Page::Telegram));
-        assert!(with(|w| w.controls.iter().all(|(i, _)| !matches!(w.items[*i], Item::Edit(..)))).unwrap(), "the simple way first");
+        let asks_for_a_key = || with(|w| w.controls.iter().any(|(i, _)| matches!(w.items[*i], Item::Edit(..)))).unwrap();
+        assert!(asks_for_a_key(), "the bot first");
+        act(Act::ByBot(false));
+        assert!(!asks_for_a_key());
         act(Act::ByBot(true));
         act(Act::ConnectBot);
         assert!(speech().contains("ключа"), "{}", speech());
