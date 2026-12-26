@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 /// Words that name the kind of an event, safe to show when they look like identifiers.
-const KINDS: [&str; 6] = ["type", "_", "event", "kind", "action", "cmd"];
+const KINDS: [&str; 7] = ["type", "_", "event", "kind", "action", "cmd", "status"];
 /// Keys that make a response worth a sample.
 const TALK: [&str; 9] = ["last_message", "lastMessage", "messages", "message", "updates", "unread_count", "newMessages", "chats", "conversations"];
 const SAMPLE: usize = 2600;
@@ -23,7 +23,11 @@ pub struct Record {
     pub seen: BTreeMap<String, Entry>,
     pub timeline: Vec<String>,
     /// Own account in MAX, to tell answers from questions.
-    me: Option<i64>,
+    pub me: Option<i64>,
+    /// The country MAX sees: shows whether a VPN is on.
+    pub country: String,
+    /// Kinds of chats in MAX: a dialog, a group, a channel.
+    chats: HashMap<i64, String>,
     pub incoming: [u32; 2],
     pub outgoing: [u32; 2],
 }
@@ -109,9 +113,17 @@ impl Record {
 
     /// Something arrived. `place` is the address or the socket. Returns the messages found in it.
     pub fn arrived(&mut self, site: usize, place: &str, live: bool, body: &str) -> (String, Vec<Talk>) {
-        let parsed = parse(body);
+        self.read(site, place, live, parse(body), body.len())
+    }
+
+    /// The same for data that has been read already; `size` is how many bytes it took.
+    pub fn read(&mut self, site: usize, place: &str, live: bool, parsed: Option<Value>, size: usize) -> (String, Vec<Talk>) {
         let sign = parsed.as_ref().map(sign).unwrap_or_default();
         let talks = parsed.as_ref().map(|v| self.talks(site, v)).unwrap_or_default();
+        let sign = match parsed.as_ref().and_then(|v| self.chat(v)) {
+            Some(kind) => format!("{sign}, {kind}"),
+            None => sign,
+        };
         let name = if sign.is_empty() { place.to_owned() } else { format!("{place} [{sign}]") };
         let keep = parsed.as_ref().is_some_and(|v| live || talkative(v, 0));
         let sample = match &parsed {
@@ -120,13 +132,13 @@ impl Record {
                 self.sample(v, "", 0, &mut s);
                 Some(s)
             }
-            None if live => Some(format!("not JSON, {} characters", body.chars().count())),
+            None if live => Some(format!("not JSON, {size} bytes")),
             _ => None,
         };
         if self.seen.len() < 400 || self.seen.contains_key(&name) {
             let e = self.seen.entry(name.clone()).or_default();
             e.count += 1;
-            e.bytes += body.len();
+            e.bytes += size;
             if let Some(s) = sample.filter(|s| e.samples.len() < SAMPLES && !e.samples.contains(s)) {
                 e.samples.push(s);
             }
@@ -149,14 +161,38 @@ impl Record {
             return new.map(|u| u[2].as_i64().map_or(Talk::Unclear, |flags| if flags & 2 != 0 { Talk::Outgoing } else { Talk::Incoming })).collect();
         }
         let payload = &v["payload"];
+        if let Some(country) = payload["location"].as_str().filter(|c| c.len() == 2) {
+            self.country = country.to_owned();
+        }
+        for chat in payload["chats"].as_array().into_iter().flatten().chain([&payload["chat"]]) {
+            if let (Some(id), Some(kind)) = (chat["id"].as_i64(), chat["type"].as_str()) {
+                self.chats.insert(id, kind.chars().filter(char::is_ascii_alphabetic).take(12).collect());
+            }
+        }
+        // Signing in with a saved key, with a code and with a password.
+        if !matches!(v["opcode"].as_i64(), Some(18 | 19 | 115 | 128)) {
+            return Vec::new();
+        }
         if let Some(id) = [&payload["profile"]["contact"]["id"], &payload["profile"]["id"]].into_iter().find_map(Value::as_i64) {
             self.me = Some(id);
+        }
+        // An edited or removed message comes the same way.
+        if v["opcode"] != 128 || v["cmd"] != 0 || !payload["message"]["status"].is_null() {
+            return Vec::new();
         }
         match (payload["message"]["sender"].as_i64(), self.me) {
             (Some(_), None) => vec![Talk::Unclear],
             (Some(from), Some(me)) => vec![if from == me { Talk::Outgoing } else { Talk::Incoming }],
             _ => Vec::new(),
         }
+    }
+}
+
+impl Record {
+    fn chat(&self, v: &Value) -> Option<String> {
+        let id = (v["opcode"] == 128).then(|| v["payload"]["chatId"].as_i64()).flatten()?;
+        let here = v["payload"]["chat"]["type"].as_str().filter(|k| k.bytes().all(|b| b.is_ascii_alphabetic()));
+        here.map(str::to_owned).or_else(|| self.chats.get(&id).cloned())
     }
 }
 
@@ -261,9 +297,15 @@ mod tests {
         assert_eq!(r.arrived(0, "im.vk.com", true, vk).1, [Talk::Incoming, Talk::Outgoing]);
         let event = r#"{"ver":11,"cmd":0,"opcode":128,"payload":{"chatId":1,"message":{"sender":555555,"text":"Привет"}}}"#;
         assert_eq!(r.arrived(1, "ws", true, event).1, [Talk::Unclear], "own account is not known yet");
-        r.arrived(1, "ws", true, r#"{"opcode":19,"payload":{"profile":{"contact":{"id":555555}}}}"#);
+        r.arrived(1, "ws", true, r#"{"opcode":19,"payload":{"profile":{"contact":{"id":555555}},"chats":[{"id":1,"type":"DIALOG"}]}}"#);
         assert_eq!(r.arrived(1, "ws", true, event).1, [Talk::Outgoing]);
         assert_eq!((r.incoming, r.outgoing), ([1, 0], [1, 1]));
+        let (name, _) = r.arrived(1, "ws", true, event);
+        assert_eq!(name, "ws [opcode 128, cmd 0, DIALOG]");
+        let edited = event.replace("\"text\"", "\"status\":\"EDITED\",\"text\"");
+        assert!(r.arrived(1, "ws", true, &edited).1.is_empty(), "nobody has written anything new");
+        r.arrived(1, "ws", true, r#"{"opcode":32,"payload":{"profile":{"contact":{"id":777777}}}}"#);
+        assert_eq!(r.me, Some(555555), "a profile of somebody else");
     }
 
     #[test]

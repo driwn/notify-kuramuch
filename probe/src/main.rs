@@ -4,6 +4,7 @@
 #![windows_subsystem = "windows"]
 mod machine;
 mod record;
+mod wire;
 
 use record::{place, Record, Talk};
 use serde_json::{json, Value};
@@ -22,8 +23,12 @@ use windows::{
 const BAR: i32 = 150;
 const HIDE_SECONDS: u32 = 120;
 const NAMES: [&str; 2] = ["VK", "MAX"];
-/// Buttons: two sites, two marks, hide, report.
-const BUTTONS: [&str; 6] = ["VK", "MAX", "Мне написали", "Я ответил(а)", "Спрятать на 2 минуты", "Скопировать отчёт"];
+/// Smaller pages lose their buttons: the sign-in page of MAX does not scroll.
+const ROOM: (f64, f64) = (1000.0, 760.0);
+/// Signs of life of MAX that say nothing: ping, statistics, waiting for the QR code.
+const NOISE: [i64; 4] = [1, 5, 288, 289];
+/// Buttons: two sites, reload, two marks, hide, report.
+const BUTTONS: [&str; 7] = ["VK", "MAX", "Обновить", "Мне написали", "Я ответил(а)", "Спрятать на 2 минуты", "Скопировать отчёт"];
 const HELP: &str = "1. Войдите в VK, потом нажмите «MAX» и войдите туда.   2. Пусть вам напишут в VK и в MAX: после каждого сообщения нажмите «Мне написали».\n\
 3. Ответьте им как обычно, хоть с телефона, и нажмите «Я ответил(а)».   4. Нажмите «Спрятать на 2 минуты», пусть напишут ещё раз.   5. «Скопировать отчёт».";
 const TIMER: usize = 1;
@@ -41,6 +46,9 @@ struct Site {
     requests: HashMap<String, Request>,
     /// Answers that never end, like event streams, are not seen; their number shows it.
     unfinished: u32,
+    /// Addresses of requests that have no answer yet, to name the ones that fail.
+    asked: HashMap<String, String>,
+    failures: u32,
 }
 
 struct App {
@@ -112,7 +120,11 @@ fn call(view: &ICoreWebView2, session: &str, method: &str, params: Value, then: 
 
 /// Data of one site, from any of its ways.
 fn arrived(site: usize, place: &str, live: bool, body: &str) {
-    let Some((name, talks)) = with(|a| a.record.arrived(site, place, live, body)) else { return };
+    let Some(found) = with(|a| a.record.arrived(site, place, live, body)) else { return };
+    tell(site, live, found, body.len());
+}
+
+fn tell(site: usize, live: bool, (name, talks): (String, Vec<Talk>), size: usize) {
     for t in &talks {
         let what = match t {
             Talk::Incoming => "ВХОДЯЩЕЕ сообщение",
@@ -122,7 +134,7 @@ fn arrived(site: usize, place: &str, live: bool, body: &str) {
         note(&format!("{}: {what}, {name}", NAMES[site]));
     }
     if live && talks.is_empty() {
-        note(&format!("{}: {name}, {} байт", NAMES[site], body.len()));
+        note(&format!("{}: {name}, {size} байт", NAMES[site]));
     }
 }
 
@@ -130,8 +142,16 @@ fn event(site: usize, view: &ICoreWebView2, name: &str, session: &str, e: Value)
     let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
     let key = format!("{session}/{}", text(&e["requestId"]));
     match name {
+        "Network.requestWillBeSent" => {
+            let to = place(&text(&e["request"]["url"]));
+            with(|a| a.sites[site].asked.insert(key, to));
+        }
         "Network.responseReceived" => {
             let kind = text(&e["type"]);
+            let status = e["response"]["status"].as_i64().unwrap_or(0);
+            if kind == "Document" || status >= 400 {
+                failed(site, status >= 400, &format!("{kind} {status} {}", place(&text(&e["response"]["url"]))));
+            }
             if !matches!(kind.as_str(), "XHR" | "Fetch" | "EventSource") {
                 return;
             }
@@ -143,6 +163,7 @@ fn event(site: usize, view: &ICoreWebView2, name: &str, session: &str, e: Value)
             });
         }
         "Network.loadingFinished" => {
+            with(|a| a.sites[site].asked.remove(&key));
             let Some(Some(request)) = with(|a| a.sites[site].requests.remove(&key)) else { return };
             with(|a| a.sites[site].unfinished -= 1);
             if e["encodedDataLength"].as_f64().unwrap_or(0.0) > 6e6 {
@@ -156,6 +177,10 @@ fn event(site: usize, view: &ICoreWebView2, name: &str, session: &str, e: Value)
             });
         }
         "Network.loadingFailed" => {
+            let to = with(|a| a.sites[site].asked.remove(&key)).flatten().unwrap_or_default();
+            if e["canceled"] != true {
+                failed(site, true, &format!("{} {} {to}", text(&e["type"]), text(&e["errorText"])));
+            }
             with(|a| a.sites[site].requests.remove(&key).map(|_| a.sites[site].unfinished -= 1));
         }
         "Network.eventSourceMessageReceived" => arrived(site, "event stream", true, &text(&e["data"])),
@@ -175,6 +200,20 @@ fn event(site: usize, view: &ICoreWebView2, name: &str, session: &str, e: Value)
             if e["response"]["opcode"] == 2 {
                 let raw = machine::from_base64(&data);
                 let head: Vec<String> = raw.iter().take(8).map(|b| format!("{b:02X}")).collect();
+                if let Some(v) = wire::frame(&raw) {
+                    let quiet = v["opcode"].as_i64().is_some_and(|c| NOISE.contains(&c));
+                    let known = with(|a| (a.record.country.clone(), a.record.me.is_some()));
+                    let Some(found) = with(|a| a.record.read(site, &format!("{to} {way}"), true, Some(v), raw.len())) else { return };
+                    if !quiet || !found.1.is_empty() {
+                        tell(site, true, found, raw.len());
+                    }
+                    let now = with(|a| (a.record.country.clone(), a.record.me.is_some()));
+                    if now != known {
+                        let (country, me) = now.unwrap_or_default();
+                        note(&format!("MAX видит страну {country}, вход {}", if me { "выполнен" } else { "ещё не выполнен" }));
+                    }
+                    return;
+                }
                 match String::from_utf8(raw.clone()) {
                     Ok(s) if s.contains('{') => arrived(site, &format!("{to} {way}, двоичное"), true, &s),
                     _ => note(&format!("{}: {to} {way}, двоичное, {} байт, начало {}", NAMES[site], raw.len(), head.join(" "))),
@@ -192,8 +231,20 @@ fn event(site: usize, view: &ICoreWebView2, name: &str, session: &str, e: Value)
     }
 }
 
+/// Pages that came and requests that did not, the first of them.
+fn failed(site: usize, bad: bool, what: &str) {
+    let count = with(|a| {
+        a.sites[site].failures += bad as u32;
+        a.sites[site].failures
+    });
+    if !bad || count.is_some_and(|n| n <= 40) {
+        note(&format!("{}: {} {what}", NAMES[site], if bad { "НЕ ЗАГРУЗИЛОСЬ" } else { "страница" }));
+    }
+}
+
 fn listen(site: usize, view: &ICoreWebView2) -> Result<()> {
     let names = [
+        "Network.requestWillBeSent",
         "Network.responseReceived",
         "Network.loadingFinished",
         "Network.loadingFailed",
@@ -265,7 +316,7 @@ fn arrange() {
         let _ = MoveWindow(help, scale(12), scale(8), r.right - scale(24), scale(56), true);
         let mut x = scale(12);
         for (i, b) in buttons.iter().enumerate() {
-            let w = scale([70, 70, 130, 130, 170, 160][i]);
+            let w = scale([60, 60, 90, 120, 120, 170, 150][i]);
             let _ = MoveWindow(*b, x, scale(70), w, scale(32), true);
             x += w + scale(8);
         }
@@ -274,6 +325,9 @@ fn arrange() {
         for (i, c) in controllers.into_iter().enumerate() {
             let Some(c) = c else { continue };
             let _ = c.SetBounds(area);
+            let units = |v: i32| v as f64 * 96.0 / GetDpiForWindow(hwnd).max(1) as f64;
+            let fit = (units(area.right - area.left) / ROOM.0).min(units(area.bottom - area.top) / ROOM.1);
+            let _ = c.SetZoomFactor(fit.clamp(0.4, 1.0));
             let _ = c.SetIsVisible(i == shown && !hidden);
         }
     }
@@ -315,6 +369,7 @@ fn report() -> String {
                 NAMES[i], a.record.incoming[i], a.record.outgoing[i], a.sites[i].unfinished
             );
         }
+        out += &format!("Страна по мнению MAX: {}\n", if a.record.country.is_empty() { "неизвестна" } else { &a.record.country });
         out += "\nХод событий:\n";
         for line in &a.record.timeline {
             out += &format!("{line}\n");
@@ -383,17 +438,24 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     arrange();
                 }
                 102 => {
+                    note("=== нажато «Обновить»");
+                    let view = with(|a| a.sites[a.shown].view.clone()).flatten();
+                    if let Some(v) = view {
+                        let _ = v.Reload();
+                    }
+                }
+                103 => {
                     note("=== нажато «Мне написали»");
                     with(|a| a.note = "Отметил: вам написали.".into());
                     tick();
                 }
-                103 => {
+                104 => {
                     note("=== нажато «Я ответил(а)»");
                     with(|a| a.note = "Отметил: вы ответили.".into());
                     tick();
                 }
-                104 => hide(true),
-                105 => copy_report(),
+                105 => hide(true),
+                106 => copy_report(),
                 _ => {}
             },
             WM_TIMER if wp.0 == TIMER => tick(),
@@ -495,15 +557,18 @@ fn window(shown: bool) -> Result<HWND> {
         };
         RegisterClassW(&class);
         let scale = GetDpiForSystem() as i32;
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut work).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let size = ((1120 * scale / 96).min(work.right - work.left), (960 * scale / 96).min(work.bottom - work.top));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("KuramychProbe"),
             w!("Проба окна Курамыча"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1100 * scale / 96,
-            820 * scale / 96,
+            work.left + (work.right - work.left - size.0) / 2,
+            work.top + (work.bottom - work.top - size.1) / 2,
+            size.0,
+            size.1,
             None,
             None,
             instance,
