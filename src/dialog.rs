@@ -4,7 +4,7 @@ use crate::{
     settings::{log, Settings},
     text::unix_now,
 };
-use std::{cell::RefCell, ffi::c_void, mem::size_of};
+use std::{cell::RefCell, ffi::c_void, mem::size_of, sync::OnceLock};
 use windows::{
     core::*,
     Win32::{
@@ -101,23 +101,39 @@ fn chosen_browser(hwnd: HWND) -> &'static browser::Browser {
     browser::ALL.get(i as usize).unwrap_or(&browser::ALL[0])
 }
 
-/// Turns on the modern look of controls. There is no resource compiler in the toolchain, so the
-/// manifest is borrowed from shell32.dll.
-fn modern_controls() {
-    unsafe {
-        let mut dir = [0u16; 260];
-        GetSystemDirectoryW(Some(&mut dir));
-        let context = ACTCTXW {
-            cbSize: size_of::<ACTCTXW>() as u32,
-            dwFlags: 0x4 | 0x8, // assembly directory and resource name are set
-            lpSource: w!("shell32.dll"),
-            lpAssemblyDirectory: PCWSTR(dir.as_ptr()),
-            lpResourceName: PCWSTR(124 as *const u16),
-            ..Default::default()
-        };
-        if let Ok(handle) = CreateActCtxW(&context) {
-            let mut cookie = 0;
-            let _ = ActivateActCtx(handle, &mut cookie);
+/// The modern look of controls, for windows created while this value lives. There is no resource
+/// compiler in the toolchain, so the manifest is borrowed from shell32.dll.
+///
+/// It must be switched off before the window procedure returns: Windows kills a program that leaves
+/// it on (0xC015000F).
+struct ModernControls(Option<usize>);
+
+impl ModernControls {
+    fn on() -> Self {
+        static CONTEXT: OnceLock<Option<usize>> = OnceLock::new();
+        let context = CONTEXT.get_or_init(|| unsafe {
+            let mut dir = [0u16; 260];
+            GetSystemDirectoryW(Some(&mut dir));
+            let context = ACTCTXW {
+                cbSize: size_of::<ACTCTXW>() as u32,
+                dwFlags: 0x4 | 0x8, // assembly directory and resource name are set
+                lpSource: w!("shell32.dll"),
+                lpAssemblyDirectory: PCWSTR(dir.as_ptr()),
+                lpResourceName: PCWSTR(124 as *const u16),
+                ..Default::default()
+            };
+            CreateActCtxW(&context).ok().map(|h| h.0 as usize)
+        });
+        let mut cookie = 0;
+        let done = context.is_some_and(|h| unsafe { ActivateActCtx(HANDLE(h as *mut c_void), &mut cookie) }.is_ok());
+        Self(done.then_some(cookie))
+    }
+}
+
+impl Drop for ModernControls {
+    fn drop(&mut self) {
+        if let Some(cookie) = self.0 {
+            let _ = unsafe { DeactivateActCtx(0, cookie) };
         }
     }
 }
@@ -127,7 +143,7 @@ pub fn open(owner: HWND, old: Settings) -> Result<HWND> {
         let _ = unsafe { SetForegroundWindow(hwnd) };
         return Ok(hwnd);
     }
-    modern_controls();
+    let _modern = ModernControls::on();
     unsafe {
         let class = w!("KuramychSettings");
         RegisterClassExW(&WNDCLASSEXW {
@@ -436,6 +452,40 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens the settings from inside a window procedure, as the cat's menu does.
+    extern "system" fn opener(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_APP {
+            open(HWND::default(), Settings::default()).unwrap();
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    #[test]
+    fn opens_again_from_the_menu() {
+        unsafe {
+            let class = w!("KuramychOpener");
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(opener),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let none = (HWND::default(), HMENU::default(), HINSTANCE::default());
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WS_POPUP, 0, 0, 1, 1, none.0, none.1, none.2, None).unwrap();
+            // The first time at the start of the program, then from the menu.
+            open(HWND::default(), Settings::default()).unwrap();
+            command(window().unwrap(), CANCEL);
+            for _ in 0..3 {
+                PostMessageW(hwnd, WM_APP, WPARAM(0), LPARAM(0)).unwrap();
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                command(window().unwrap(), CANCEL);
+            }
+        }
+    }
 
     fn type_in(hwnd: HWND, id: i32, text: &str) {
         unsafe { SetWindowTextW(item(hwnd, id), &HSTRING::from(text)) }.unwrap();

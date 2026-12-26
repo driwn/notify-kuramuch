@@ -49,6 +49,7 @@ A source thread sends `Event::Card` (personal: one new card) or `Event::Snapshot
 - **An answer in the community** is an outgoing message with `admin_author_id`. Automatic greetings do not have it.
 - **Mail.ru IMAP**: no IDLE; commands sent before the previous answer are ignored, so one at a time; the Sent folder is found through `XLIST`.
 - **Versions are pinned** (`windows` 0.58, `schannel` 0.1.27). Newer ones need `dlltool` with an assembler, which the gnu toolchain without Visual Studio does not have. There is no resource compiler either: the manifest for modern controls is borrowed from `shell32.dll`.
+- **An activation context left on inside a window procedure kills the program** (0xC015000F, no panic in the log). `ModernControls` in `dialog.rs` switches it off by itself.
 - **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. Its caches grow and shrink in a saw-tooth, so compare the lowest points when looking for a leak.
 
 ## Rules
