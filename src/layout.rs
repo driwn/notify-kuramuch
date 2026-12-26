@@ -1,0 +1,124 @@
+//! Where everything is, in units of 1/96 inch. The window has a fixed size, the cat sits in its
+//! bottom right corner and rows are stacked above him. Empty places let clicks through.
+pub const WIDTH: f32 = 300.0;
+pub const MAX_CARDS: usize = 4;
+pub const CAT_W: f32 = 132.0;
+pub const CAT_H: f32 = 120.0;
+pub const CARD_H: f32 = 70.0;
+const GAP: f32 = 7.0;
+const MORE_H: f32 = 22.0;
+const NOTE_H: f32 = 40.0;
+pub const HEIGHT: f32 = MAX_CARDS as f32 * (CARD_H + GAP) + MORE_H + GAP + NOTE_H + GAP + CAT_H;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    Close(usize),
+    Card(usize),
+    Cat,
+    Nothing,
+}
+
+pub const CAT: Rect = Rect { x: WIDTH - CAT_W, y: HEIGHT - CAT_H, w: CAT_W, h: CAT_H };
+
+/// The whole floor: the furious cat runs all over it.
+pub const FLOOR: Rect = Rect { x: 0.0, y: HEIGHT - CAT_H, w: WIDTH, h: CAT_H };
+
+pub struct Layout {
+    pub cards: Vec<Rect>,
+    pub more: Option<Rect>,
+    pub note: Option<Rect>,
+}
+
+pub fn close_button(card: &Rect) -> Rect {
+    Rect { x: card.x + card.w - 28.0, y: card.y + 2.0, w: 26.0, h: 26.0 }
+}
+
+pub fn layout(cards: usize, note: bool) -> Layout {
+    let mut y = CAT.y;
+    let mut row = |h: f32| {
+        y -= h + GAP;
+        Rect { x: 1.0, y: y + 1.0, w: WIDTH - 2.0, h: h - 2.0 }
+    };
+    let note = note.then(|| row(NOTE_H));
+    let more = (cards > MAX_CARDS).then(|| row(MORE_H));
+    let mut rects: Vec<Rect> = (0..cards.min(MAX_CARDS)).map(|_| row(CARD_H)).collect();
+    rects.reverse();
+    Layout { cards: rects, more, note }
+}
+
+impl Layout {
+    pub fn hit(&self, x: f32, y: f32) -> Hit {
+        for (i, c) in self.cards.iter().enumerate() {
+            if close_button(c).has(x, y) {
+                return Hit::Close(i);
+            }
+            if c.has(x, y) {
+                return Hit::Card(i);
+            }
+        }
+        // Clicks reach the window only where something is drawn, and on the floor that is the cat.
+        if FLOOR.has(x, y) {
+            Hit::Cat
+        } else {
+            Hit::Nothing
+        }
+    }
+}
+
+/// Keeps the window's bottom right corner on the visible desktop.
+pub fn clamp_corner((right, bottom): (i32, i32), (l, t, r, b): (i32, i32, i32, i32), cat: (i32, i32)) -> (i32, i32) {
+    (right.min(r).max(l + cat.0), bottom.min(b).max(t + cat.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_fit_the_window_and_do_not_overlap() {
+        for n in 0..20 {
+            for note in [false, true] {
+                let l = layout(n, note);
+                let mut rows: Vec<Rect> = l.cards.iter().copied().chain(l.more).chain(l.note).collect();
+                rows.push(CAT);
+                assert!(rows[0].y >= 0.0);
+                assert!(rows.windows(2).all(|w| w[0].y + w[0].h < w[1].y));
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_land_where_drawn() {
+        let l = layout(6, true);
+        assert_eq!(l.cards.len(), MAX_CARDS);
+        assert!(l.more.is_some());
+        let c = l.cards[1];
+        assert_eq!(l.hit(c.x + 20.0, c.y + 30.0), Hit::Card(1));
+        assert_eq!(l.hit(c.x + c.w - 10.0, c.y + 10.0), Hit::Close(1));
+        assert_eq!(l.hit(WIDTH - 60.0, HEIGHT - 40.0), Hit::Cat);
+        assert_eq!(l.hit(10.0, HEIGHT - 40.0), Hit::Cat, "he may be running there");
+        assert_eq!(l.hit(10.0, c.y - 3.0), Hit::Nothing);
+    }
+
+    #[test]
+    fn cat_returns_from_a_disconnected_monitor() {
+        let desk = (0, 0, 1920, 1080);
+        assert_eq!(clamp_corner((3000, 500), desk, (132, 120)), (1920, 500));
+        assert_eq!(clamp_corner((-500, -500), desk, (132, 120)), (132, 120));
+        assert_eq!(clamp_corner((900, 700), desk, (132, 120)), (900, 700));
+    }
+}

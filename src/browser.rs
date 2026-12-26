@@ -1,0 +1,150 @@
+//! The browser that shows personal VK messages, and its notification settings.
+use crate::registry::*;
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+const SITES: [&str; 3] = ["https://vk.com", "https://vk.ru", "https://web.vk.me"];
+const LIST: &str = "NotificationsAllowedForUrls";
+const DEFAULT: &str = "DefaultNotificationsSetting";
+const BLOCK: u32 = 2;
+/// Remembers that the default was set by us, so that undo removes only our own change.
+const OURS: &str = "SOFTWARE\\Kuramych";
+const TOASTS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications";
+const TOAST_APPS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
+
+#[derive(PartialEq, Debug)]
+pub struct Browser {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub process: &'static str,
+    /// Lower case parts of the name under which Windows shows its notifications.
+    marks: &'static [&'static str],
+    policy: Option<&'static str>,
+}
+
+pub static ALL: [Browser; 5] = [
+    Browser { id: "chrome", name: "Chrome", process: "chrome.exe", marks: &["chrome"], policy: Some("SOFTWARE\\Policies\\Google\\Chrome") },
+    Browser {
+        id: "yandex",
+        name: "Яндекс Браузер",
+        process: "browser.exe",
+        marks: &["yandex", "яндекс"],
+        policy: Some("SOFTWARE\\Policies\\YandexBrowser"),
+    },
+    Browser { id: "edge", name: "Edge", process: "msedge.exe", marks: &["edge"], policy: Some("SOFTWARE\\Policies\\Microsoft\\Edge") },
+    Browser { id: "opera", name: "Opera", process: "opera.exe", marks: &["opera"], policy: None },
+    Browser { id: "firefox", name: "Firefox", process: "firefox.exe", marks: &["firefox"], policy: None },
+];
+
+pub fn by_id(id: &str) -> &'static Browser {
+    ALL.iter().find(|b| b.id == id).unwrap_or(&ALL[0])
+}
+
+impl Browser {
+    pub fn owns(&self, app: &str) -> bool {
+        let app = app.to_lowercase();
+        self.marks.iter().any(|m| app.contains(m))
+    }
+
+    pub fn can_be_set_up(&self) -> bool {
+        self.policy.is_some()
+    }
+
+    /// Allows notifications from VK only. Needs administrator rights.
+    pub fn allow_only_vk(&self) -> bool {
+        self.policy.is_some_and(|p| allow(HKEY_LOCAL_MACHINE, p, self.id))
+    }
+
+    /// Removes VK from the list and the ban on other sites, if the ban was ours.
+    pub fn restore(&self) -> bool {
+        self.policy.is_some_and(|p| restore(HKEY_LOCAL_MACHINE, p, self.id))
+    }
+
+    /// Turns notifications of this browser on in Windows itself. No administrator rights needed.
+    pub fn enable_in_windows(&self) {
+        let user = HKEY_CURRENT_USER;
+        if get_number(user, TOASTS, "ToastEnabled") == Some(0) {
+            set_number(user, TOASTS, "ToastEnabled", 1);
+        }
+        for app in subkeys(user, TOAST_APPS).into_iter().filter(|a| self.owns(a)) {
+            let path = format!("{TOAST_APPS}\\{app}");
+            if get_number(user, &path, "Enabled") == Some(0) {
+                set_number(user, &path, "Enabled", 1);
+            }
+        }
+    }
+}
+
+fn listed(root: HKEY, policy: &str) -> Vec<(u32, String)> {
+    let path = format!("{policy}\\{LIST}");
+    (1..=200).filter_map(|i| Some((i, get_text(root, &path, &i.to_string())?))).collect()
+}
+
+fn allow(root: HKEY, policy: &str, id: &str) -> bool {
+    let path = format!("{policy}\\{LIST}");
+    let mut ok = true;
+    for site in SITES {
+        let now = listed(root, policy);
+        if now.iter().all(|(_, v)| v != site) {
+            let free = (1..).find(|i| now.iter().all(|(n, _)| n != i)).unwrap_or(1);
+            ok &= set_text(root, &path, &free.to_string(), site);
+        }
+    }
+    if get_number(root, policy, DEFAULT).is_none() {
+        ok &= set_number(root, OURS, id, 1) && set_number(root, policy, DEFAULT, BLOCK);
+    }
+    ok
+}
+
+fn restore(root: HKEY, policy: &str, id: &str) -> bool {
+    let path = format!("{policy}\\{LIST}");
+    let mut ok = true;
+    for (i, site) in listed(root, policy) {
+        if SITES.contains(&site.as_str()) {
+            ok &= delete(root, &path, &i.to_string());
+        }
+    }
+    if get_number(root, OURS, id) == Some(1) {
+        ok &= delete(root, policy, DEFAULT) && delete(root, OURS, id);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{core::HSTRING, Win32::System::Registry::RegDeleteTreeW};
+
+    #[test]
+    fn notifications_are_matched_by_browser() {
+        assert!(by_id("chrome").owns("Google Chrome"));
+        assert!(by_id("yandex").owns("Яндекс Браузер"));
+        assert!(by_id("edge").owns("Microsoft Edge"));
+        assert!(!by_id("chrome").owns("Discord"));
+        assert_eq!(by_id("unknown").id, "chrome");
+    }
+
+    /// Works under a throwaway key of the current user, the real policies are not touched.
+    #[test]
+    fn restore_removes_only_our_changes() {
+        let user = HKEY_CURRENT_USER;
+        let base = format!("Software\\KuramychTest{}", std::process::id());
+        let (policy, list) = (format!("{base}\\Policy"), format!("{base}\\Policy\\{LIST}"));
+        let id = format!("test{}", std::process::id());
+        set_text(user, &list, "1", "https://bank.example");
+
+        assert!(allow(user, &policy, &id));
+        assert!(allow(user, &policy, &id), "the second time changes nothing");
+        assert_eq!(listed(user, &policy).len(), 1 + SITES.len());
+        assert_eq!(get_number(user, &policy, DEFAULT), Some(BLOCK));
+
+        assert!(restore(user, &policy, &id));
+        assert_eq!(listed(user, &policy), [(1, "https://bank.example".to_string())]);
+        assert_eq!(get_number(user, &policy, DEFAULT), None);
+
+        set_number(user, &policy, DEFAULT, 1);
+        assert!(allow(user, &policy, &id) && restore(user, &policy, &id));
+        assert_eq!(get_number(user, &policy, DEFAULT), Some(1), "a default set by someone else stays");
+
+        let _ = unsafe { RegDeleteTreeW(user, &HSTRING::from(base)) };
+    }
+}
