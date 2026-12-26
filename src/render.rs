@@ -78,8 +78,8 @@ fn samples(now: Instant) -> Vec<Card> {
 pub fn scenes(path: &str, scale: f32) -> Result<()> {
     let now = Instant::now();
     let cards = samples(now);
-    let blind = Some("Chrome закрыт, личку VK не вижу");
-    let both = Some("Chrome закрыт, личку VK не вижу\nПочта не приняла адрес или пароль");
+    let blind = Some("Нужно войти в VK. Нажмите сюда");
+    let both = Some("Нужно войти в VK. Нажмите сюда\nПочта не приняла адрес или пароль");
     let crashed = format!("{}\n{}", report::CRASHED, report::CLICK);
     let list = [
         (0, Pose::Sleep, None),

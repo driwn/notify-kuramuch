@@ -150,10 +150,10 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::from_base64;
+    use crate::text::from_base64;
 
     /// Real frames of a page nobody has signed in to: the first greeting and the wait for the QR code.
-    const REAL: &str = include_str!("../frames.txt");
+    const REAL: &str = include_str!("../assets/max-frames.txt");
 
     #[test]
     fn real_frames_are_read() {

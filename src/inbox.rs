@@ -11,14 +11,14 @@ const RING_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Source {
-    /// Personal VK page, seen through browser notifications.
+    /// Personal VK page, seen in the cat's own window.
     Personal,
     /// VK community, seen through the VK API.
     Community,
     Mail,
-    /// Personal Telegram, seen by the owner's bot or through notifications of Telegram Desktop.
+    /// Personal Telegram, seen by the owner's bot.
     Telegram,
-    /// Personal chats of the MAX messenger, seen through notifications of its program.
+    /// Personal chats of the MAX messenger, seen in the cat's own window.
     Max,
 }
 

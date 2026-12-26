@@ -13,11 +13,11 @@ pub const LOG: &str = "kotik.log";
 /// A longer log loses its older half.
 const LOG_LIMIT: u64 = 256 * 1024;
 
-/// A program or a site watched through its notifications.
+/// A messenger watched in the cat's own window.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Watched {
     pub on: bool,
-    /// A message has come this way at least once.
+    /// Somebody has signed in there.
     pub proven: bool,
 }
 
@@ -28,17 +28,13 @@ pub struct Settings {
     pub sound: bool,
     /// Smooth motion; without it the cat changes once a second.
     pub smooth: bool,
-    /// Personal VK messages, through this browser.
+    /// Personal VK messages.
     pub personal: Watched,
-    pub browser: String,
     pub mail: Option<mail::Account>,
     pub community: Option<community::Account>,
-    /// The Telegram program, used while there is no bot.
-    pub telegram: Watched,
+    /// Personal Telegram.
     pub bot: Option<telegram::Account>,
     pub max: Watched,
-    /// The browser where MAX is open, empty for the MAX program.
-    pub max_browser: String,
 }
 
 impl Default for Settings {
@@ -47,37 +43,28 @@ impl Default for Settings {
             corner: None,
             sound: true,
             smooth: true,
-            personal: Watched { on: true, proven: false },
-            browser: "chrome".into(),
+            personal: Watched::default(),
             mail: None,
             community: None,
-            telegram: Watched::default(),
             bot: None,
             max: Watched::default(),
-            max_browser: String::new(),
         }
     }
 }
 
 impl Settings {
-    /// The switch of a source that is watched through notifications.
+    /// The switch of a source that is watched in the cat's own window.
     pub fn watched(&mut self, source: Source) -> Option<&mut Watched> {
         match source {
             Source::Personal => Some(&mut self.personal),
-            Source::Telegram => Some(&mut self.telegram),
             Source::Max => Some(&mut self.max),
             _ => None,
         }
     }
 
-    /// VK and MAX in one browser cannot be told apart: a notification does not name its site.
-    pub fn clash(&self, source: Source) -> bool {
-        self.browser == self.max_browser && (source == Source::Personal && self.max.on || source == Source::Max && self.personal.on)
-    }
-
     /// Nothing is connected yet.
     pub fn is_empty(&self) -> bool {
-        !self.personal.proven && !self.telegram.on && !self.max.on && self.mail.is_none() && self.community.is_none() && self.bot.is_none()
+        !self.personal.on && !self.max.on && self.mail.is_none() && self.community.is_none() && self.bot.is_none()
     }
 }
 
@@ -100,8 +87,7 @@ fn parse(text: &str) -> Settings {
         corner: get("corner").and_then(|v| v.split_once(',')).and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))),
         sound: get("sound") != Some("0"),
         smooth: get("smooth") != Some("0"),
-        personal: Watched { on: get("personal") != Some("0"), proven: flag("proven") },
-        browser: get("browser").unwrap_or("chrome").to_owned(),
+        personal: Watched { on: flag("personal"), proven: flag("personal_signed") },
         mail: get("mail")
             .filter(|a| !a.is_empty())
             .and_then(|a| Some(mail::Account { address: a.to_owned(), password: secret("mail_password")?, since: since("mail_since") })),
@@ -111,27 +97,16 @@ fn parse(text: &str) -> Settings {
             name: line("vk_name"),
             since: since("vk_since"),
         }),
-        telegram: Watched { on: flag("telegram"), proven: flag("telegram_proven") },
         bot: secret("telegram_key").map(|token| telegram::Account { token, bot: line("telegram_bot") }),
-        max: Watched { on: flag("max"), proven: flag("max_proven") },
-        max_browser: line("max_browser"),
+        max: Watched { on: flag("max"), proven: flag("max_signed") },
     }
 }
 
 fn print(s: &Settings) -> Option<String> {
     let line = |v: &str| v.replace(['\r', '\n'], " ");
     let mut out = format!(
-        "sound={}\nsmooth={}\npersonal={}\nproven={}\nbrowser={}\ntelegram={}\ntelegram_proven={}\nmax={}\nmax_proven={}\nmax_browser={}\n",
-        s.sound as u8,
-        s.smooth as u8,
-        s.personal.on as u8,
-        s.personal.proven as u8,
-        s.browser,
-        s.telegram.on as u8,
-        s.telegram.proven as u8,
-        s.max.on as u8,
-        s.max.proven as u8,
-        s.max_browser
+        "sound={}\nsmooth={}\npersonal={}\npersonal_signed={}\nmax={}\nmax_signed={}\n",
+        s.sound as u8, s.smooth as u8, s.personal.on as u8, s.personal.proven as u8, s.max.on as u8, s.max.proven as u8
     );
     if let Some((x, y)) = s.corner {
         out += &format!("corner={x},{y}\n");
@@ -249,13 +224,10 @@ mod tests {
             sound: false,
             smooth: false,
             personal: Watched { on: false, proven: true },
-            browser: "yandex".into(),
             mail: Some(mail::Account { address: "shop@mail.ru".into(), password: "p=a\"s s".into(), since: 5 }),
             community: Some(community::Account { token: "vk1.a.key".into(), group: 42, name: "Ленина 5 = центр".into(), since: 6 }),
-            telegram: Watched { on: true, proven: true },
             bot: Some(telegram::Account { token: "1:key".into(), bot: "kuramych_bot".into() }),
             max: Watched { on: true, proven: false },
-            max_browser: "edge".into(),
         };
         let text = print(&full).unwrap();
         assert!(!text.contains("vk1.a.key") && !text.contains("p=a") && !text.contains("1:key"), "secrets are encrypted");

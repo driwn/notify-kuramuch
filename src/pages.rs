@@ -2,7 +2,6 @@
 //! have never set up anything, the help pages answer their questions. No window handles here, only
 //! the picture.
 use crate::{
-    browser::{self, Site},
     canvas::{Canvas, Font, Rgb},
     inbox::{Pose, Source},
     layout::{Rect, CAT_H, CAT_W},
@@ -119,19 +118,14 @@ impl Page {
     }
 
     /// What the cat says until something happens.
-    pub fn hint(self, s: &Settings, by_bot: bool) -> &'static str {
+    pub fn hint(self, s: &Settings) -> &'static str {
         match self {
             Page::Start => "Нажмите «Начать», и я всё покажу по шагам.",
-            Page::Personal => "Идите сверху вниз, по одному пункту. Спешить некуда.",
+            Page::Personal | Page::Max => "Входить нужно один раз. Потом я буду следить сам, даже когда окно спрятано.",
             Page::Mail => "Пароль для меня создаёт сама почта. Обычный пароль от ящика не подойдёт.",
             Page::Community => "Ключ длинный, набирать его не нужно: скопируйте и нажмите «Вставить».",
-            Page::Telegram if by_bot => {
-                "Через бота карточка уходит сама после ответа. Но VPN должен работать для всего компьютера, а не внутри Telegram."
-            }
-            Page::Telegram => "Так проще, и подойдёт любой VPN или прокси. Но карточку после ответа убираете вы, а Telegram нельзя закрывать.",
-            Page::Max if s.max_browser.is_empty() => "Программу MAX потом не закрывайте, иначе я ничего не увижу. Свернуть можно.",
-            Page::Max => "Браузер с MAX потом не закрывайте, иначе я ничего не увижу. Свернуть можно.",
-            Page::Done if s.is_empty() && !s.personal.on => "Следить пока не за чем. Выберите слева, что подключить.",
+            Page::Telegram => "Telegram у нас открывается только с VPN. Он должен работать для всего компьютера, а не внутри Telegram.",
+            Page::Done if s.is_empty() => "Следить пока не за чем. Выберите слева, что подключить.",
             Page::Done => "Я уже слежу. Настройки потом открываются правой кнопкой по мне или по значку у часов.",
             Page::HelpMoods => "Чем дольше ждёт заказчик, тем заметнее я себя веду.",
             Page::HelpCards => "Главное правило: увидели карточку, нажали, ответили.",
@@ -144,14 +138,9 @@ impl Page {
 /// Pages that are opened in the browser or copied as a link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Link {
-    VkSettings,
-    Vk,
     MailPasswords,
     Keys,
-    TelegramProgram,
     BotFather,
-    MaxProgram,
-    Max,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,21 +149,18 @@ pub enum Act {
     Open(Link),
     Copy(Link),
     Paste(Field),
-    /// Turns a source watched through notifications on or off.
-    Watch(Source),
-    /// Waits for a test message.
-    Test(Source),
-    Browser(usize),
-    /// Where MAX is open: a browser or the program.
-    MaxPlace(Option<usize>),
-    SetUpBrowser(Site),
-    RestoreBrowser(Site),
+    /// Turns a source on and shows its page in the cat's own window.
+    SignIn(Source),
+    SignOut(Source),
+    Window(Source),
+    /// Notifications of Windows from browsers and messengers.
+    Notices,
+    /// Undoes what version 1.0 did to the browsers.
+    FreeBrowsers,
     ConnectMail,
     DisconnectMail,
     ConnectCommunity,
     DisconnectCommunity,
-    /// Telegram through the bot or through notifications.
-    ByBot(bool),
     ConnectBot,
     DisconnectBot,
     Autostart,
@@ -215,7 +201,6 @@ pub enum Face {
     Main,
     Plain,
     Link,
-    Choice(bool),
     Switch(bool),
     /// In the left column: (number, connected, open now).
     Step(usize, bool, bool),
@@ -232,17 +217,23 @@ pub enum Item {
     Edit(Rect, Field, &'static str),
 }
 
+/// On the yellow card a note says where to click, here there are buttons for that.
+fn plain(note: &str) -> &str {
+    note.split(". Нажмите сюда").next().unwrap_or(note)
+}
+
 /// Everything the pages depend on.
 pub struct View<'a> {
     pub s: &'a Settings,
     pub notes: &'a [Option<String>; Source::COUNT],
-    pub browsers: &'a [usize],
     pub autostart: bool,
+    /// Notifications of Windows from messengers are on.
+    pub notices: bool,
+    /// A browser still has the limits set by version 1.0.
+    pub limited: bool,
     pub typed: &'a [String; Field::COUNT],
     pub speech: &'a str,
     pub busy: bool,
-    /// The Telegram page shows the way through the bot.
-    pub by_bot: bool,
 }
 
 pub struct Fonts {
@@ -297,24 +288,6 @@ impl Flow<'_> {
     fn answer(&mut self, question: &str, answer: &str) {
         self.text(question, Style::Bold, 1.0);
         self.text(answer, Style::Body, 10.0);
-    }
-
-    /// The title of a source watched through notifications, with its switch.
-    fn title(&mut self, name: &str, label: &str, source: Source, on: bool) {
-        self.items.push(Item::Text(Rect { x: LEFT, y: self.y, w: 300.0, h: 31.0 }, name.into(), Style::Head));
-        self.items.push(Item::Button(Rect { x: RIGHT - 200.0, y: 26.0, w: 200.0, h: 28.0 }, label.into(), Act::Watch(source), Face::Switch(on)));
-        self.y += 43.0;
-    }
-
-    /// Buttons in a row, one of them chosen.
-    fn choices(&mut self, list: Vec<(&str, Act, bool)>, width: &dyn Fn(&str) -> f32) {
-        let mut x = LEFT + if self.n > 0 { INDENT } else { 0.0 };
-        for (name, act, chosen) in list {
-            let w = width(name) + 32.0;
-            self.items.push(Item::Button(Rect { x, y: self.y, w, h: ROW }, name.into(), act, Face::Choice(chosen)));
-            x += w + 8.0;
-        }
-        self.y += ROW + 12.0;
     }
 
     /// A numbered step, with what to press on the right. A link can also be copied.
@@ -378,28 +351,23 @@ fn connected(page: Page, s: &Settings) -> bool {
         Page::Personal => s.personal.on && s.personal.proven,
         Page::Mail => s.mail.is_some(),
         Page::Community => s.community.is_some(),
-        Page::Telegram => s.bot.is_some() || s.telegram.on && s.telegram.proven,
+        Page::Telegram => s.bot.is_some(),
         Page::Max => s.max.on && s.max.proven,
         _ => false,
     }
 }
 
-const UNTESTED: &str = ", ещё не проверено";
-const SET_UP: &str = "Теперь уберём уведомления других сайтов, чтобы мне не мешала реклама. Windows спросит разрешение, нажмите «Да». В меню браузера появится надпись «Управляется вашей организацией», так и должно быть.";
-const NO_SET_UP: &str = "В настройках этого браузера разрешите уведомления только для этого сайта, а остальным запретите. Здесь я сам не умею.";
+const UNTESTED: &str = ", входа ещё не было";
 
 pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
     let s = v.s;
     let height = |t: &str, style: Style, w: f32| c.measure(t, fonts.of(style), w).map_or(20.0, |m| m.1);
-    let width = |t: &str| c.measure(t, &fonts.button, 300.0).map_or(100.0, |m| m.0);
     let mut f = Flow { y: 24.0, n: 0, items: Vec::new(), height: &height };
     for (i, p) in page.list().iter().enumerate() {
         let r = Rect { x: 14.0, y: 64.0 + i as f32 * 42.0, w: SIDE - 28.0, h: 36.0 };
         f.items.push(Item::Button(r, p.label().into(), Act::Go(*p), Face::Step(i + 1, connected(*p, s), *p == page)));
     }
     let done = connected(page, s);
-    let vk = browser::by_id(&s.browser);
-    let max = browser::ALL.iter().find(|b| b.id == s.max_browser);
     match page {
         Page::Start => {
             f.text("Здравствуйте! Я Мистер Курамыч", Style::Head, 14.0);
@@ -412,33 +380,35 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             f.text("Что приготовить", Style::Bold, 6.0);
             for line in [
                 "•  Телефон: на него могут прийти коды подтверждения.",
-                "•  VK, открытый в браузере на этом компьютере.",
+                "•  Аккаунты VK и MAX, куда пишут заказчики.",
                 "•  Почту Mail.ru. К ней должен быть привязан телефон.",
                 "•  Права администратора в сообществе VK. Если их нет, позовите владельца.",
-                "•  Программы Telegram и MAX, если заказчики пишут туда.",
+                "•  Программу Telegram, если заказчики пишут туда.",
             ] {
                 f.text(line, Style::Body, 4.0);
             }
             f.y += 12.0;
             f.button("Как мной пользоваться", Act::Go(Page::HelpMoods), Face::Plain, 210.0);
         }
-        Page::Personal => {
-            f.title("Личка VK", "Следить за личкой", Source::Personal, s.personal.on);
-            f.step("В каком браузере на этом компьютере открыт VK?", None);
-            f.y -= 4.0;
-            let free = v.browsers.iter().filter(|i| !s.max.on || browser::ALL[**i].id != s.max_browser);
-            f.choices(free.map(|i| (browser::ALL[*i].name, Act::Browser(*i), browser::ALL[*i].id == vk.id)).collect(), &width);
-            f.step(
-                "Откройте настройки VK и включите уведомления о личных сообщениях. Если браузер спросит, нажмите «Разрешить».",
-                Some(("Открыть настройки VK", Act::Open(Link::VkSettings))),
-            );
-            if vk.can_be_set_up() {
-                f.step(SET_UP, Some(("Настроить браузер", Act::SetUpBrowser(Site::Vk))));
-            } else {
-                f.step(NO_SET_UP, None);
+        Page::Personal | Page::Max if done => {
+            let (source, name) = if page == Page::Max { (Source::Max, "MAX") } else { (Source::Personal, "Личка VK") };
+            f.text(name, Style::Head, 18.0);
+            match &v.notes[source as usize] {
+                Some(note) => f.status(Some(false), "Не вижу", plain(note)),
+                None => f.status(Some(true), "Подключено", "Вижу сообщения"),
             }
-            f.step("Закройте все окна браузера и откройте VK снова.", Some(("Открыть VK", Act::Open(Link::Vk))));
-            f.step("Нажмите «Проверить» и попросите кого-нибудь написать вам в личку.", Some(("Проверить", Act::Test(Source::Personal))));
+            f.y += 8.0;
+            f.text("Попросите кого-нибудь написать вам: появится карточка. Нажмите на неё, откроется моё окно с этим чатом. Ответьте там или с телефона, и карточка уйдёт сама.", Style::Body, 12.0);
+            f.text("Группы, каналы и рассылки я не показываю.", Style::Body, 18.0);
+            f.button("Открыть моё окно", Act::Window(source), Face::Plain, 210.0);
+            f.button("Отключить", Act::SignOut(source), Face::Plain, 210.0);
+        }
+        Page::Personal => {
+            f.text("Личка VK", Style::Head, 14.0);
+            f.text("У меня есть своё окно с VK. Обычно оно спрятано, и браузер держать открытым больше не нужно.", Style::Body, 16.0);
+            f.step("Нажмите «Войти в VK». Откроется моё окно с сайтом VK.", Some(("Войти в VK", Act::SignIn(Source::Personal))));
+            f.step("Войдите в аккаунт, куда пишут заказчики: телефоном или QR‑кодом. Если VK пришлёт код, он придёт на телефон.", None);
+            f.step("Когда войдёте, окно спрячется само, а здесь появится зелёная галочка.", None);
         }
         Page::Mail if done => {
             f.text("Почта Mail.ru", Style::Head, 18.0);
@@ -497,88 +467,51 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             }
             f.y += 8.0;
             f.text("Попросите кого-нибудь написать вам в Telegram. Карточка появится за несколько секунд. Потом ответьте: если карточка ушла сама, всё работает.", Style::Body, 12.0);
-            f.text("Если после ответа карточка осталась, нажмите на неё, и она уйдёт.", Style::Body, 18.0);
+            f.text("Если после ответа карточка осталась, нажмите на неё, и она уйдёт.", Style::Body, 12.0);
+            f.text(
+                "Мешают окошки самого Telegram? Откройте в нём «Настройки» → «Уведомления и звуки» и выключите «Уведомления на рабочем столе».",
+                Style::Body,
+                18.0,
+            );
             f.button("Отключить бота", Act::DisconnectBot, Face::Plain, 180.0);
         }
         Page::Telegram => {
-            if v.by_bot {
-                f.text("Telegram", Style::Head, 12.0);
-            } else {
-                f.title("Telegram", "Следить за Telegram", Source::Telegram, s.telegram.on);
-            }
-            f.choices(vec![("Через бота", Act::ByBot(true), v.by_bot), ("По уведомлениям", Act::ByBot(false), !v.by_bot)], &width);
-            if v.by_bot {
-                f.step(
-                    "Откройте в Telegram бота BotFather и отправьте ему /newbot. Придумайте имя и адрес нового бота.",
-                    Some(("Открыть BotFather", Act::Open(Link::BotFather))),
-                );
-                f.step("Отправьте /mybots, выберите своего бота, потом «Bot Settings» → «Secretary Mode» и включите.", None);
-                f.step("В Telegram: «Настройки» → три точки вверху → «Изменить профиль» → «Автоматизация чатов». Впишите адрес бота и добавьте. Право отвечать давать не нужно.", None);
-                f.step("Скопируйте ключ, который прислал BotFather, и вставьте сюда.", None);
-                f.edit(Field::BotKey, "ключ бота, например 123456:ABC…", true);
-                f.button("Подключить бота", Act::ConnectBot, Face::Main, 190.0);
-            } else {
-                f.step(
-                    "Установите программу Telegram на этот компьютер и войдите в аккаунт точки.",
-                    Some(("Скачать Telegram", Act::Open(Link::TelegramProgram))),
-                );
-                f.step(
-                    "В Telegram: «Настройки» → «Уведомления и звуки». Включите «Использовать уведомления Windows», без этого я ничего не увижу.",
-                    None,
-                );
-                f.step("Там же выключите уведомления групп и каналов, чтобы мне не мешали чужие сообщения.", None);
-                f.step("Нажмите «Проверить» и попросите кого-нибудь написать вам в Telegram.", Some(("Проверить", Act::Test(Source::Telegram))));
-            }
+            f.text("Telegram", Style::Head, 12.0);
+            f.step(
+                "Откройте в Telegram бота BotFather и отправьте ему /newbot. Придумайте имя и адрес нового бота.",
+                Some(("Открыть BotFather", Act::Open(Link::BotFather))),
+            );
+            f.step("Отправьте /mybots, выберите своего бота, потом «Bot Settings» → «Secretary Mode» и включите.", None);
+            f.step("В Telegram: «Настройки» → три точки вверху → «Изменить профиль» → «Автоматизация чатов». Впишите адрес бота и добавьте. Право отвечать давать не нужно.", None);
+            f.step("Скопируйте ключ, который прислал BotFather, и вставьте сюда.", None);
+            f.edit(Field::BotKey, "ключ бота, например 123456:ABC…", true);
+            f.button("Подключить бота", Act::ConnectBot, Face::Main, 190.0);
         }
         Page::Max => {
-            f.title("MAX", "Следить за MAX", Source::Max, s.max.on);
-            f.step("Где на этом компьютере открыт MAX?", None);
-            f.y -= 4.0;
-            let mut places = vec![("Программа", Act::MaxPlace(None), max.is_none())];
-            // Notifications do not tell the site, so VK and MAX need different browsers.
-            let free = v.browsers.iter().filter(|i| !s.personal.on || browser::ALL[**i].id != vk.id);
-            places.extend(free.map(|i| (browser::ALL[*i].name, Act::MaxPlace(Some(*i)), browser::ALL[*i].id == s.max_browser)));
-            f.choices(places, &width);
-            if let Some(b) = max {
-                f.step(
-                    "Откройте MAX и войдите в аккаунт точки. Если браузер спросит про уведомления, нажмите «Разрешить».",
-                    Some(("Открыть MAX", Act::Open(Link::Max))),
-                );
-                if b.can_be_set_up() {
-                    f.step(SET_UP, Some(("Настроить браузер", Act::SetUpBrowser(Site::Max))));
-                } else {
-                    f.step(NO_SET_UP, None);
-                }
-                f.step("Закройте все окна этого браузера и откройте MAX снова.", None);
-            } else {
-                f.step("Установите программу MAX на этот компьютер и войдите в аккаунт точки.", Some(("Скачать MAX", Act::Open(Link::MaxProgram))));
-                f.step("В настройках MAX включите уведомления. Пусть их показывает Windows: окошки самого MAX я не вижу. Нет такого выбора? Нажмите в шаге 1 на браузер.", None);
-            }
-            f.step("Нажмите «Проверить» и попросите кого-нибудь написать вам в MAX.", Some(("Проверить", Act::Test(Source::Max))));
+            f.text("MAX", Style::Head, 14.0);
+            f.text("У меня есть своё окно с MAX. Обычно оно спрятано, а программа MAX для меня не нужна.", Style::Body, 16.0);
+            f.step("Нажмите «Войти в MAX». Откроется моё окно с сайтом MAX.", Some(("Войти в MAX", Act::SignIn(Source::Max))));
+            f.step("Войдите в аккаунт, куда пишут заказчики: наведите на QR‑код телефон, где открыт MAX, или введите номер.", None);
+            f.step("Когда войдёте, окно спрячется само, а здесь появится зелёная галочка.", None);
         }
         Page::Done => {
-            f.text(if s.is_empty() && !s.personal.on { "Пока ничего не подключено" } else { "Как я слежу" }, Style::Head, 10.0);
-            let untested = |w: crate::settings::Watched| if w.proven { "" } else { UNTESTED };
+            f.text(if s.is_empty() { "Пока ничего не подключено" } else { "Как я слежу" }, Style::Head, 10.0);
+            let window = |w: crate::settings::Watched| format!("В своём окне{}", if w.proven { "" } else { UNTESTED });
             let mut row = |title: &str, on: bool, source: Source, good: String| match (on, v.notes[source as usize].as_deref()) {
                 (false, _) => f.status(None, title, "Не слежу"),
-                (true, Some(note)) => f.status(Some(false), title, note),
+                (true, Some(note)) => f.status(Some(false), title, plain(note)),
                 (true, None) => f.status((!good.ends_with(UNTESTED)).then_some(true), title, &good),
             };
-            row("Личка VK", s.personal.on, Source::Personal, format!("Слежу через {}{}", vk.name, untested(s.personal)));
+            row("Личка VK", s.personal.on, Source::Personal, window(s.personal));
             row("Почта Mail.ru", s.mail.is_some(), Source::Mail, s.mail.as_ref().map_or(String::new(), |m| m.address.clone()));
             row("Сообщество VK", s.community.is_some(), Source::Community, s.community.as_ref().map_or(String::new(), |c| c.name.clone()));
-            let telegram = s.bot.as_ref().map_or_else(|| format!("По уведомлениям{}", untested(s.telegram)), |b| format!("Через бота @{}", b.bot));
-            row("Telegram", s.telegram.on || s.bot.is_some(), Source::Telegram, telegram);
-            row(
-                "MAX",
-                s.max.on,
-                Source::Max,
-                format!("{}{}", max.map_or("Через программу".into(), |b| format!("Через {}", b.name)), untested(s.max)),
-            );
+            row("Telegram", s.bot.is_some(), Source::Telegram, s.bot.as_ref().map_or(String::new(), |b| format!("Через бота @{}", b.bot)));
+            row("MAX", s.max.on, Source::Max, window(s.max));
             f.y += 6.0;
             f.switch("Запускать меня вместе с Windows (не выключайте)", Act::Autostart, v.autostart);
             f.switch("Звук, когда приходит сообщение", Act::Sound, s.sound);
             f.switch("Плавная анимация (выключите, если компьютер тормозит)", Act::Smooth, s.smooth);
+            f.switch("Уведомления Windows от браузеров, Telegram и MAX (лучше выключить)", Act::Notices, v.notices);
         }
         Page::HelpMoods => {
             f.text("Что я показываю", Style::Head, 16.0);
@@ -605,33 +538,25 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
         Page::HelpCards => {
             f.text("Карточки", Style::Head, 12.0);
             f.answer("Нажмите на карточку", "Откроется переписка или почта. Там и ответьте.");
-            f.answer("Почта и сообщество VK", "Карточка уйдёт сама, когда вы ответите.");
+            f.answer("Когда карточка уйдёт?", "Сама, как только вы ответите: в моём окне, в браузере или с телефона. Просто прочитать мало.");
             f.answer(
-                "Личка VK, Telegram и MAX",
-                "Здесь ответ я обычно не вижу, поэтому карточка уходит, как только на неё нажали. Сразу ответьте, иначе заказчик потеряется.",
+                "Карточка ушла от нажатия?",
+                "Так бывает в Telegram, пока я не увидел вашего первого ответа. Сразу ответьте, иначе заказчик потеряется.",
             );
             f.answer("Крестик", "Убирает карточку насовсем, даже если не ответили. Нажимайте, только когда отвечать не нужно.");
-            f.answer("Каждое утро", "Сначала сами загляните в VK, Telegram и MAX: то, что пришло при выключенном компьютере, я мог не увидеть.");
+            f.answer("Каждое утро", "Загляните в VK, MAX и Telegram сами: если ночью написали многие, я мог увидеть не всех.");
             f.answer("Кот мешает?", "Перетащите его мышкой в другое место.");
         }
         Page::HelpPersonal => {
             f.text("Личка VK", Style::Head, 12.0);
             f.answer(
-                "Почему нельзя закрывать браузер?",
-                "VK не даёт программам читать личку, поэтому я смотрю на уведомления браузера. Окно можно свернуть, но не закрыть.",
+                "Это безопасно?",
+                "Да. Это обычный сайт VK внутри моего окна. Пароль вводите вы сами, я его не вижу. Я только смотрю, кто написал и ответили ли ему.",
             );
-            f.answer(
-                "Что включить в настройках VK?",
-                "Найдите «Личные сообщения» и включите уведомления. Если рядом есть переключатель уведомлений в браузере, включите и его.",
-            );
-            f.answer(
-                "«Управляется вашей организацией»",
-                "Эта надпись появляется в меню браузера после шага 3. Она значит, что уведомления теперь показывает только VK.",
-            );
-            f.answer("Личка не приходит", "Пройдите шаги 2, 3 и 4 ещё раз. Проверьте, что в Windows выключен режим «Не беспокоить».");
-            if vk.is_set_up(Site::Vk) {
-                f.button("Вернуть браузер как было", Act::RestoreBrowser(Site::Vk), Face::Plain, 230.0);
-            }
+            f.answer("VK снова и снова просит проверку", "Выключите VPN, войдите, потом включите снова. Входить каждый раз не придётся.");
+            f.answer("Нужно сменить аккаунт", "Нажмите «Открыть моё окно» и выйдите из VK там. Потом войдите в другой аккаунт.");
+            f.answer("Окно не нужно?", "Закройте его крестиком: оно только спрячется, а я продолжу следить.");
+            f.answer("Сообщения сообщества", "Их я показываю отдельно, страница «Сообщество VK».");
         }
         Page::HelpMail => {
             f.text("Почта Mail.ru", Style::Head, 12.0);
@@ -670,29 +595,26 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 "Нет пункта «Автоматизация чатов»",
                 "Обновите Telegram. Или добавьте бота с телефона, это делают один раз. Android: «Настройки» → «Аккаунт». iPhone: «Настройки» → «Изм.».",
             );
-            f.answer("Через бота или по уведомлениям?", "Лучше через бота. Уведомления теряются, и ответа по ним не видно.");
             f.answer(
                 "Как создать бота?",
                 "На /newbot BotFather спросит имя, потом адрес: он должен кончаться на bot. В ответ придёт ключ. Для каждой точки нужен свой бот.",
             );
             f.answer("Бот увидит личные чаты?", "Только те, что вы разрешите. В «Автоматизации чатов» можно исключить любые.");
-            f.answer(
-                "«Нет связи с Telegram»",
-                "Включите VPN для всего компьютера. Прокси внутри самого Telegram мне не поможет: тогда выберите «По уведомлениям».",
-            );
-            f.answer("Приходят сообщения из групп", "В Telegram: «Настройки» → «Уведомления и звуки», выключите группы и каналы.");
+            f.answer("«Нет связи с Telegram»", "Включите VPN для всего компьютера. Прокси внутри самого Telegram мне не поможет.");
+            f.answer("Мешают окошки Telegram", "В Telegram: «Настройки» → «Уведомления и звуки», выключите «Уведомления на рабочем столе».");
         }
         Page::HelpMax => {
             f.text("MAX", Style::Head, 12.0);
-            f.answer("Программа или браузер?", "Попробуйте программу. Если при проверке ничего не пришло, откройте MAX в браузере, но не в том, где открыт VK: в одном я их не различу.");
             f.answer(
-                "Сообщения не приходят",
-                "Проверьте, что MAX открыт. Потом в Windows: «Параметры» → «Система» → «Уведомления», найдите там MAX или браузер и включите.",
+                "Нужна ли программа MAX?",
+                "Мне нет: у меня своё окно. Если она стоит и мешает своими окошками, выключите в ней уведомления или закройте её.",
             );
-            f.answer("Карточка не уходит после ответа", "Ответ в MAX я не вижу. Нажимайте на карточку, она уйдёт, и сразу отвечайте.");
-            if max.is_some_and(|b| b.is_set_up(Site::Max)) {
-                f.button("Вернуть браузер как было", Act::RestoreBrowser(Site::Max), Face::Plain, 230.0);
-            }
+            f.answer(
+                "Как войти по QR‑коду?",
+                "На телефоне откройте MAX, найдите в настройках устройства и вход по QR‑коду и наведите камеру на моё окно.",
+            );
+            f.answer("Нужно сменить аккаунт", "Нажмите «Открыть моё окно» и выйдите из MAX там. Потом войдите в другой аккаунт.");
+            f.answer("«Нужно войти в MAX»", "Так бывает, если на телефоне завершили все сеансы. Нажмите на жёлтую карточку и войдите снова.");
         }
         Page::HelpTrouble => {
             f.text("Если что-то не так", Style::Head, 12.0);
@@ -701,8 +623,8 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 "Щёлкните правой кнопкой по значку у часов и выберите «Вернуть кота в угол экрана». Если значка нет, запустите kuramych.exe ещё раз.",
             );
             f.answer(
-                "«Windows не разрешает мне читать уведомления»",
-                "Пуск → «Параметры» → «Конфиденциальность» → «Уведомления», разрешите доступ приложениям.",
+                "«Нужна программа Microsoft»",
+                "На старых Windows 10 её может не быть. Нажмите на жёлтую карточку, запустите скачанный файл и подождите минуту.",
             );
             f.answer("«Нет связи»", "Проверьте интернет. Я сам попробую ещё раз.");
             f.answer("Компьютер тормозит", "Правой кнопкой по коту, снимите галочку «Плавная анимация».");
@@ -711,6 +633,12 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 "Нажмите кнопку и вставьте отчёт в сообщение владельцу: Ctrl и V одновременно. Паролей и переписки в нём нет.",
             );
             f.button("Скопировать отчёт об ошибке", Act::CopyReport, Face::Plain, 260.0);
+            if v.limited {
+                // Next to the other one, there is no room below.
+                f.y -= ROW + 14.0;
+                let r = Rect { x: LEFT + 272.0, y: f.y, w: RIGHT - LEFT - 272.0, h: ROW + 2.0 };
+                f.items.push(Item::Button(r, "Вернуть браузеру уведомления".into(), Act::FreeBrowsers, Face::Plain));
+            }
         }
     }
 
@@ -769,11 +697,6 @@ pub fn button(c: &Canvas, fonts: &Fonts, r: &Rect, label: &str, face: Face, t: T
             c.text(label, &fonts.button, *r, INK)?;
         }
         Face::Link => c.text(label, &fonts.button, *r, if t.hover { ACCENT_DARK } else { ACCENT })?,
-        Face::Choice(on) => {
-            let back = if on || t.hover { CREAM } else { 0xFFFFFF };
-            c.panel(&inner, 9.0, back, if on { ACCENT } else { 0xC9BDAE }, if on { 2.0 } else { 1.0 })?;
-            c.text(label, &fonts.button, *r, if on { ACCENT_DARK } else { INK })?;
-        }
         Face::Switch(on) => {
             let (y, knob) = (r.y + r.h / 2.0, r.x + if on { 29.0 } else { 13.0 });
             c.fill(&Rect { x: r.x + 2.0, y: y - 10.0, w: 38.0, h: 20.0 }, 10.0, if on { GOOD } else { 0xBDB3A8 })?;
@@ -902,21 +825,21 @@ mod tests {
         let fonts = Fonts::new(&c).unwrap();
         let community = Some(community::Account { token: String::new(), group: 1, name: "Копицентр".into(), since: 0 });
         let blank = Settings::default();
-        let half = Settings { community: community.clone(), browser: "opera".into(), max_browser: "firefox".into(), ..Default::default() };
+        let half = Settings { community: community.clone(), personal: Watched { on: true, proven: false }, ..Default::default() };
         let mail = Some(mail::Account { address: "a@mail.ru".into(), password: String::new(), since: 0 });
         let on = Watched { on: true, proven: true };
         let bot = Some(telegram::Account { token: String::new(), bot: "kuramych_bot".into() });
-        let full = Settings { community, mail, bot, personal: on, max: on, max_browser: "edge".into(), ..Default::default() };
+        let full = Settings { community, mail, bot, personal: on, max: on, ..Default::default() };
         let note = Some("VK ответил ошибкой".to_string());
-        for (s, notes, by_bot) in [
+        for (s, notes, limited) in [
             (&blank, Default::default(), false),
-            (&blank, Default::default(), true),
             (&half, [note.clone(), None, None, None, None], true),
+            (&full, Default::default(), true),
             (&full, std::array::from_fn(|_| note.clone()), false),
         ] {
             for page in all_pages() {
                 let typed = Default::default();
-                let view = View { s, notes: &notes, browsers: &[0, 1, 2, 3, 4], autostart: false, typed: &typed, speech: "", busy: false, by_bot };
+                let view = View { s, notes: &notes, autostart: false, notices: true, limited, typed: &typed, speech: "", busy: false };
                 let items = build(page, &view, &c, &fonts);
                 let all: Vec<Rect> = items.iter().map(place).collect();
                 for (i, a) in all.iter().enumerate() {
@@ -933,19 +856,6 @@ mod tests {
     }
 
     #[test]
-    fn vk_and_max_never_share_a_browser() {
-        let c = Canvas::new(WIDTH, HEIGHT, 1.0).unwrap();
-        let fonts = Fonts::new(&c).unwrap();
-        let on = Watched { on: true, proven: false };
-        let s = Settings { personal: on, max: on, max_browser: "edge".into(), ..Default::default() };
-        let (notes, typed) = Default::default();
-        let view = View { s: &s, notes: &notes, browsers: &[0, 1, 2], autostart: false, typed: &typed, speech: "", busy: false, by_bot: false };
-        let offered = |page, act: Act| build(page, &view, &c, &fonts).iter().any(|i| matches!(i, Item::Button(_, _, a, _) if *a == act));
-        assert!(offered(Page::Personal, Act::Browser(0)) && !offered(Page::Personal, Act::Browser(2)));
-        assert!(offered(Page::Max, Act::MaxPlace(Some(2))) && !offered(Page::Max, Act::MaxPlace(Some(0))));
-    }
-
-    #[test]
     fn help_and_steps_lead_to_each_other() {
         let s = Settings::default();
         for page in [Page::Personal, Page::Mail, Page::Community, Page::Telegram, Page::Max] {
@@ -959,8 +869,8 @@ mod tests {
     fn hints_fit_the_speech() {
         let c = Canvas::new(WIDTH, HEIGHT, 1.0).unwrap();
         let fonts = Fonts::new(&c).unwrap();
-        for (page, by_bot) in all_pages().flat_map(|p| [(p, false), (p, true)]) {
-            assert!(c.measure(page.hint(&Settings::default(), by_bot), &fonts.body, SPEECH.w - 36.0).unwrap().1 <= SPEECH.h - 6.0, "{page:?}");
+        for page in all_pages() {
+            assert!(c.measure(page.hint(&Settings::default()), &fonts.body, SPEECH.w - 36.0).unwrap().1 <= SPEECH.h - 6.0, "{page:?}");
         }
     }
 }

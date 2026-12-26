@@ -88,7 +88,7 @@ fn state(message: &Value) -> State {
     }
 }
 
-fn describe(m: &Value) -> String {
+pub fn describe(m: &Value) -> String {
     let text = m["text"].as_str().unwrap_or("").replace('\n', " ");
     let files = m["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
     let first = files.first().map(|a| match a["type"].as_str().unwrap_or("") {

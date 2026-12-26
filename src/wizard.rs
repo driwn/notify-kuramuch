@@ -1,18 +1,17 @@
 //! The setup window: leads by the hand through the pages, checks every login at once and saves it.
 use crate::{
-    browser::{self, enable_in_windows, Browser, Site},
     canvas::Canvas,
     clipboard, community,
     inbox::{Pose, Source},
     layout::Rect,
-    mail,
+    mail, notices,
     pages::{self, Act, Face, Field, Fonts, Item, Link, Page, Touch, View},
     report,
     settings::{self, Settings, Watched},
     stage::Stage,
     telegram,
     text::unix_now,
-    toasts,
+    web,
 };
 use std::{
     cell::RefCell,
@@ -40,8 +39,6 @@ const ENTER: usize = 1;
 const ESCAPE: usize = 2;
 const EN_SETFOCUS: usize = 0x100;
 const EN_KILLFOCUS: usize = 0x200;
-/// After this time without the test message the cat says what may be wrong.
-const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Wizard {
     hwnd: HWND,
@@ -57,15 +54,12 @@ struct Wizard {
     controls: Vec<(usize, HWND)>,
     typed: [String; Field::COUNT],
     notes: [Option<String>; Source::COUNT],
-    browsers: Vec<usize>,
     speech: String,
     mood: Pose,
     mood_until: Option<Instant>,
     busy: bool,
-    /// The Telegram page shows the way through the bot.
-    by_bot: bool,
-    /// Where the test message is awaited, since when, and whether advice has been given.
-    testing: Option<(Source, Instant, bool)>,
+    /// Where the employee is signing in right now.
+    signing: Option<Source>,
     hover: Option<usize>,
     focus: Option<Field>,
     last_tick: Instant,
@@ -100,32 +94,30 @@ pub fn window() -> Option<HWND> {
     with(|w| w.hwnd)
 }
 
-/// A notification has arrived: if the user was testing the setup, it works. Older messages may
-/// come again when the watching starts anew, they prove nothing.
-pub fn caught(source: Source, at: Instant) {
-    let tested = with(|w| {
+/// An account has been signed in to in the cat's own window.
+pub fn joined(source: Source) {
+    let waited = with(|w| {
         if let Some(watched) = w.s.watched(source) {
             watched.proven = true;
         }
-        w.testing.take_if(|(s, start, _)| *s == source && at + Duration::from_secs(2) >= *start).is_some()
+        w.signing.take_if(|s| *s == source).map(|_| w.hwnd)
     });
-    if tested == Some(true) {
-        settings::log(&format!("test of {source:?}: passed"));
-        say("Поймал! Теперь я вижу эти сообщения. Нажмите «Дальше».", Pose::Happy);
-        rebuild();
+    let Some(waited) = waited else { return };
+    if let Some(hwnd) = waited {
+        web::hide();
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        say("Получилось! Теперь я вижу эти сообщения. Нажмите «Дальше».", Pose::Happy);
     }
+    rebuild();
 }
 
 /// The cat has learned whether a source can be seen.
 pub fn note(source: Source, note: Option<String>) {
-    let state = with(|w| {
-        w.notes[source as usize] = note.clone();
-        (matches!(w.page, Page::Done | Page::Telegram), w.testing.is_some_and(|(s, ..)| s == source))
+    let shown = with(|w| {
+        w.notes[source as usize] = note;
+        matches!(w.page, Page::Done | Page::Personal | Page::Telegram | Page::Max)
     });
-    if let (Some((_, true)), Some(note)) = (state, note) {
-        say(&format!("{note}. Исправьте это, и я продолжу проверку."), Pose::Nervous);
-    }
-    if state.is_some_and(|(shown, _)| shown) {
+    if shown == Some(true) {
         rebuild();
     }
 }
@@ -164,12 +156,12 @@ impl Wizard {
         f(&View {
             s: &self.s,
             notes: &self.notes,
-            browsers: &self.browsers,
             autostart: settings::autostart(),
+            notices: !notices::are_off(),
+            limited: notices::browser_limited(),
             typed: &self.typed,
             speech: &self.speech,
             busy: self.busy,
-            by_bot: self.by_bot,
         })
     }
 
@@ -221,15 +213,14 @@ impl Wizard {
         }
     }
 
-    /// Returns what to say when the test takes too long.
-    fn tick(&mut self) -> Option<&'static str> {
+    fn tick(&mut self) {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         if self.mood_until.is_some_and(|t| now >= t) {
             (self.mood, self.mood_until) = (Pose::Awake, None);
         }
-        let mood = if self.busy || self.testing.is_some() { Pose::Nervous } else { self.mood };
+        let mood = if self.busy { Pose::Nervous } else { self.mood };
         let before = (self.stage.pose, self.stage.frame());
         self.stage.advance(dt, &[], None, mood);
         let changed = before != (self.stage.pose, self.stage.frame());
@@ -252,16 +243,6 @@ impl Wizard {
             }
             self.hover = hover;
         }
-        let (source, _, told) = self.testing.as_mut().filter(|(_, start, told)| !*told && now.saturating_duration_since(*start) > PATIENCE)?;
-        *told = true;
-        settings::log(&format!("test of {source:?}: nothing came"));
-        Some(match source {
-            Source::Telegram => "Пока ничего. В Telegram точно включено «Использовать уведомления Windows»? Сообщение нужно из личного чата.",
-            Source::Max if self.s.max_browser.is_empty() => {
-                "Пока ничего. Возможно, MAX показывает свои окошки. Проверьте шаг 3 или выберите вверху браузер вместо программы."
-            }
-            _ => "Пока ничего. Проверьте, что браузеру разрешены уведомления и в Windows выключен режим «Не беспокоить».",
-        })
     }
 }
 
@@ -370,16 +351,9 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; Source::COUNT], he
             (_, true) => Page::Start,
             _ => Page::Done,
         };
-        let mut browsers = browser::installed();
-        for (i, b) in browser::ALL.iter().enumerate() {
-            if (b.id == s.browser || b.id == s.max_browser) && !browsers.contains(&i) {
-                browsers.push(i);
-            }
-        }
         let wizard = Wizard {
             hwnd,
             owner,
-            by_bot: s.bot.is_some() || !s.telegram.on,
             s,
             page,
             fonts: Fonts::new(&canvas)?,
@@ -390,18 +364,17 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; Source::COUNT], he
             controls: Vec::new(),
             typed: Default::default(),
             notes,
-            browsers,
             speech: String::new(),
             mood: Pose::Awake,
             mood_until: None,
             busy: false,
-            testing: None,
+            signing: None,
             hover: None,
             focus: None,
             last_tick: Instant::now(),
         };
         WIZARD.with(|w| *w.borrow_mut() = Some(wizard));
-        with(|w| w.speak(page.hint(&w.s, w.by_bot), Pose::Awake));
+        with(|w| w.speak(page.hint(&w.s), Pose::Awake));
         rebuild();
         SetTimer(hwnd, 1, 31, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -414,7 +387,6 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; Source::COUNT], he
 fn work(speech: &str, f: impl FnOnce() -> Outcome + Send + 'static) {
     let Some(hwnd) = with(|w| {
         w.busy = true;
-        w.testing = None;
         w.hwnd.0 as isize
     }) else {
         return;
@@ -462,12 +434,17 @@ fn go(page: Page) {
     with(|w| {
         w.read_fields();
         w.page = page;
-        w.testing = None;
         if !w.busy {
-            w.speak(page.hint(&w.s, w.by_bot), Pose::Awake);
+            w.speak(page.hint(&w.s), Pose::Awake);
         }
     });
     rebuild();
+}
+
+/// Shows a page of the cat's own window. False when Windows has no engine for it.
+fn show(source: Source) -> bool {
+    // In tests there is no cat, and no window to show.
+    with(|w| w.owner.is_invalid()) == Some(true) || web::show(source, None)
 }
 
 fn ask(text: &str) -> bool {
@@ -512,7 +489,7 @@ fn connect_bot(token: String) -> Outcome {
             Outcome::good(speech, Some(Box::new(|s| s.bot = Some(telegram::Account { token, bot }))))
         }
         Err(e) if e.is_refusal() => Outcome::bad(format!("Не подошло: {}. Исправьте и нажмите ещё раз.", e.text)),
-        Err(e) => Outcome::bad(format!("{}. Если VPN работает только внутри Telegram, выберите «По уведомлениям».", capital(&e.text))),
+        Err(e) => Outcome::bad(format!("{}. VPN должен работать для всего компьютера, а не только внутри Telegram.", capital(&e.text))),
     }
 }
 
@@ -522,17 +499,12 @@ fn capital(s: &str) -> String {
 
 fn address(link: Link, group: &str) -> String {
     match link {
-        Link::VkSettings => "https://vk.com/settings?act=notify".into(),
-        Link::Vk => Site::Vk.chats().into(),
         Link::MailPasswords => "https://account.mail.ru/user/2-step-auth/passwords/".into(),
         Link::Keys => match page_name(group) {
             n if n.is_empty() => "https://vk.com/groups?tab=admin".into(),
             n => format!("https://vk.com/{n}?act=tokens"),
         },
-        Link::TelegramProgram => "https://desktop.telegram.org".into(),
         Link::BotFather => "https://t.me/BotFather".into(),
-        Link::MaxProgram => "https://download.max.ru".into(),
-        Link::Max => Site::Max.chats().into(),
     }
 }
 
@@ -565,15 +537,6 @@ fn act(act: Act) {
     with(Wizard::read_fields);
     let Some((s, typed)) = with(|w| (w.s.clone(), w.typed.clone())) else { return };
     let typed = |f: Field| typed[f as usize].clone();
-    let vk = browser::by_id(&s.browser);
-    let max = browser::ALL.iter().find(|b| b.id == s.max_browser);
-    let of = move |site: Site| -> &'static Browser {
-        if site == Site::Vk {
-            vk
-        } else {
-            max.unwrap_or(vk)
-        }
-    };
     match act {
         Act::Go(page) => go(page),
         Act::Open(link) => {
@@ -582,8 +545,9 @@ fn act(act: Act) {
                 Link::BotFather if telegram::program().is_some() => unsafe {
                     ShellExecuteW(HWND::default(), w!("open"), w!("tg://resolve?domain=BotFather"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
                 },
-                Link::Max => of(Site::Max).open(&page),
-                _ => vk.open(&page),
+                _ => unsafe {
+                    ShellExecuteW(HWND::default(), w!("open"), &HSTRING::from(page), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                },
             }
             say("Открыл. Сделайте там, что написано в этом пункте, и вернитесь ко мне.", Pose::Awake);
         }
@@ -591,75 +555,59 @@ fn act(act: Act) {
             Ok(()) => say("Ссылка скопирована. Вставьте её в адресную строку браузера: Ctrl и V одновременно, потом Enter.", Pose::Awake),
             Err(_) => say("Не получилось скопировать. Попробуйте ещё раз.", Pose::Blind),
         },
-        Act::Watch(source) | Act::Test(source) if with(|w| w.s.clash(source)) == Some(true) => {
-            say("VK и MAX в одном браузере я не различу. Выберите в шаге 1 другой браузер.", Pose::Blind);
-        }
-        Act::Watch(source) => {
+        Act::SignIn(source) => {
             apply(|s| {
                 if let Some(w) = s.watched(source) {
-                    w.on = !w.on;
+                    w.on = true;
                 }
             });
+            with(|w| w.signing = Some(source));
             rebuild();
-        }
-        Act::Browser(i) => {
-            apply(|s| (s.browser, s.personal.proven) = (browser::ALL[i].id.into(), s.personal.proven && s.browser == browser::ALL[i].id));
-            rebuild();
-        }
-        Act::MaxPlace(place) => {
-            let id = place.map_or("", |i| browser::ALL[i].id);
-            apply(|s| (s.max_browser, s.max.proven) = (id.into(), s.max.proven && s.max_browser == id));
-            go(Page::Max);
-        }
-        Act::ByBot(on) => {
-            with(|w| w.by_bot = on);
-            go(Page::Telegram);
-        }
-        Act::SetUpBrowser(site) => work("Настраиваю. Windows спросит разрешение, нажмите «Да».", move || {
-            let b = of(site);
-            enable_in_windows(&b.origin(site));
-            if elevated(&format!("--allow-{} {}", site.id(), b.id)) {
-                Outcome::good("Готово! Теперь закройте все окна браузера и откройте страницу снова.", None)
+            if show(source) {
+                say("Открыл своё окно. Войдите там в аккаунт точки, и я сразу вернусь сюда.", Pose::Awake);
             } else {
-                Outcome::bad(
-                    "Не получилось: Windows не дала прав. Нажмите ещё раз и ответьте «Да», или позовите того, кто знает пароль администратора.",
-                )
+                say(
+                    "В Windows не хватает программы Microsoft. Она скачивается в браузере: запустите её, подождите минуту и нажмите ещё раз.",
+                    Pose::Nervous,
+                );
             }
-        }),
-        Act::RestoreBrowser(site) => {
-            if ask("Вернуть настройки уведомлений браузера как было? Сообщения из него я после этого могу не увидеть.")
+        }
+        Act::Window(source) => {
+            show(source);
+        }
+        Act::SignOut(source) => {
+            if ask("Отключить? Сообщения отсюда я больше не увижу. Вход в аккаунт останется, подключить снова можно одной кнопкой.")
             {
-                work("Возвращаю как было. Windows спросит разрешение.", move || {
-                    if elevated(&format!("--restore {}", of(site).id)) {
-                        Outcome::good("Вернул настройки браузера как было.", None)
-                    } else {
-                        Outcome::bad("Не получилось: Windows не дала прав администратора.")
+                apply(|s| {
+                    if let Some(w) = s.watched(source) {
+                        *w = Watched::default();
                     }
                 });
+                go(if source == Source::Max { Page::Max } else { Page::Personal });
             }
         }
-        Act::Test(source) => {
-            enable_in_windows(&match (source, max) {
-                (Source::Telegram, _) => toasts::TELEGRAM,
-                (Source::Max, None) => toasts::MAX,
-                (Source::Max, Some(b)) => b.origin(Site::Max),
-                _ => vk.origin(Site::Vk),
-            });
-            let mut was_on = false;
-            apply(|s| {
-                if let Some(w) = s.watched(source) {
-                    was_on = std::mem::replace(&mut w.on, true);
-                }
-            });
-            let note = with(|w| {
-                w.testing = Some((source, Instant::now(), false));
-                w.notes[source as usize].clone().filter(|_| was_on)
-            });
-            match note.flatten() {
-                Some(note) => say(&format!("{note}. Исправьте это, и я продолжу проверку."), Pose::Nervous),
-                None => say("Жду сообщение… Пусть напишет кто-то другой, не с этого аккаунта. Обычно я замечаю за пару секунд.", Pose::Nervous),
+        Act::Notices => {
+            let off = !notices::are_off();
+            let seen = s.personal.proven || s.max.proven || s.bot.is_some();
+            if off && !seen {
+                say("Сначала подключите VK, MAX или Telegram, иначе о сообщениях не узнает никто.", Pose::Nervous);
+            } else if !notices::turn(off) {
+                say("Не получилось: Windows не дала изменить уведомления.", Pose::Blind);
+            } else if off {
+                say("Выключил. Если окошки ещё появляются, перезапустите браузер. Вернуть можно этим же переключателем.", Pose::Happy);
+            } else {
+                say("Вернул уведомления как было.", Pose::Awake);
             }
             rebuild();
+        }
+        Act::FreeBrowsers => {
+            work("Возвращаю как было. Windows спросит разрешение, нажмите «Да».", || {
+                if elevated("--restore") {
+                    Outcome::good("Вернул браузеру его уведомления. Он сам это заметит после перезапуска.", None)
+                } else {
+                    Outcome::bad("Не получилось: Windows не дала прав администратора.")
+                }
+            })
         }
         Act::Paste(field) => {
             let edit = with(|w| w.controls.iter().find(|(i, _)| matches!(&w.items[*i], Item::Edit(_, f, _) if *f == field)).map(|(_, h)| *h));
@@ -777,9 +725,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_COMMAND => command(wp),
         WM_OUTCOME => finish(*unsafe { Box::from_raw(lp.0 as *mut Outcome) }),
         WM_TIMER => {
-            if let Some(advice) = with(Wizard::tick).flatten() {
-                say(advice, Pose::Nervous);
-            }
+            with(Wizard::tick);
         }
         WM_DRAWITEM => {
             with(|w| w.draw_button(unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) }));
@@ -820,36 +766,33 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 /// Pictures of the pages for the README and for checks: a name and what is on it.
 pub fn pictures(scale: f32) -> Result<Vec<(String, Canvas)>> {
     let on = Watched { on: true, proven: true };
-    let new = Settings { personal: Watched::default(), ..Default::default() };
+    let new = Settings::default();
     let full = Settings {
         personal: on,
         mail: Some(mail::Account { address: "kopi@mail.ru".into(), password: String::new(), since: 0 }),
         community: Some(community::Account { token: String::new(), group: 1, name: "Копицентр на Ленина".into(), since: 0 }),
-        telegram: on,
         max: Watched { on: true, proven: false },
         ..Default::default()
     };
     let bot = Settings { bot: Some(telegram::Account { token: String::new(), bot: "kopi_lenina_bot".into() }), ..full.clone() };
-    let browser = Settings { max_browser: "edge".into(), ..full.clone() };
     let typed =
         ["kopi@mail.ru", "0123456789abcdef", "vk.com/kopicentr", "0123456789abcdef0123456789abcdef", "123456:0123456789abcdef"].map(Into::into);
     let blank: [String; Field::COUNT] = Default::default();
     let quiet: [Option<String>; Source::COUNT] = Default::default();
-    let trouble = [Some("Chrome закрыт, сообщения VK не вижу".into()), None, None, None, Some("MAX закрыт, сообщения MAX не вижу".into())];
+    let trouble = [Some("нужно войти в VK. Нажмите сюда".into()), None, None, None, Some("нет связи с MAX, проверьте интернет".into())];
     let good = "Почта подключена, теперь слежу и за ней! Нажмите «Дальше».";
     let bad = "Mail.ru не пустил. Проверьте адрес. Пароль нужен тот, что создан для кота, с «Полным доступом к Почте», а не обычный.";
     let mut shots = vec![
         ("start", Page::Start, &new, &quiet, &typed, None, Pose::Awake),
         ("personal", Page::Personal, &new, &quiet, &typed, None, Pose::Awake),
+        ("personal-done", Page::Personal, &full, &quiet, &typed, None, Pose::Happy),
         ("mail", Page::Mail, &new, &quiet, &typed, None, Pose::Awake),
         ("mail-empty", Page::Mail, &new, &quiet, &blank, Some(bad), Pose::Blind),
         ("mail-done", Page::Mail, &full, &quiet, &typed, Some(good), Pose::Happy),
         ("community", Page::Community, &new, &quiet, &typed, None, Pose::Awake),
         ("telegram", Page::Telegram, &new, &quiet, &typed, None, Pose::Awake),
-        ("telegram-bot", Page::Telegram, &new, &quiet, &typed, None, Pose::Awake),
         ("telegram-done", Page::Telegram, &bot, &quiet, &typed, None, Pose::Happy),
-        ("max", Page::Max, &full, &quiet, &typed, None, Pose::Awake),
-        ("max-browser", Page::Max, &browser, &quiet, &typed, None, Pose::Awake),
+        ("max", Page::Max, &new, &quiet, &typed, None, Pose::Awake),
         ("done", Page::Done, &full, &quiet, &typed, None, Pose::Happy),
         ("trouble", Page::Done, &bot, &trouble, &typed, None, Pose::Awake),
     ];
@@ -861,9 +804,8 @@ pub fn pictures(scale: f32) -> Result<Vec<(String, Canvas)>> {
         let fonts = Fonts::new(&canvas)?;
         let mut stage = Stage::default();
         (0..80).for_each(|_| stage.advance(0.031, &[], None, pose));
-        let by_bot = name == "telegram-bot" || s.bot.is_some();
-        let speech = speech.unwrap_or(page.hint(s, by_bot));
-        let view = View { s, notes, browsers: &[0, 1, 2], autostart: true, typed, speech, busy: false, by_bot };
+        let speech = speech.unwrap_or(page.hint(s));
+        let view = View { s, notes, autostart: true, notices: true, limited: false, typed, speech, busy: false };
         let items = pages::build(page, &view, &canvas, &fonts);
         canvas.draw(None, || pages::paint(&canvas, &fonts, &items, &view, &stage, None))?;
         all.push((name.to_owned(), canvas));
@@ -913,11 +855,6 @@ mod tests {
         act(Act::ConnectCommunity);
         assert!(speech().contains("ключа"), "{}", speech());
         act(Act::Go(Page::Telegram));
-        let asks_for_a_key = || with(|w| w.controls.iter().any(|(i, _)| matches!(w.items[*i], Item::Edit(..)))).unwrap();
-        assert!(asks_for_a_key(), "the bot first");
-        act(Act::ByBot(false));
-        assert!(!asks_for_a_key());
-        act(Act::ByBot(true));
         act(Act::ConnectBot);
         assert!(speech().contains("ключа"), "{}", speech());
         act(Act::Go(Page::Mail));
@@ -935,41 +872,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fresh_message_passes_the_test() {
+    fn signing_in_is_noticed() {
         open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
-        let start = Instant::now() + Duration::from_secs(60);
-        with(|w| w.testing = Some((Source::Max, start, false)));
-        caught(Source::Max, start - Duration::from_secs(30));
-        caught(Source::Telegram, start + Duration::from_secs(1));
-        assert!(with(|w| w.testing.is_some()).unwrap(), "an old notification or another program proves nothing");
-        caught(Source::Max, start + Duration::from_secs(1));
-        assert!(speech().contains("Поймал") && with(|w| w.s.max.proven).unwrap());
+        act(Act::Go(Page::Max));
+        act(Act::SignIn(Source::Max));
+        assert!(with(|w| w.s.max.on && !w.s.max.proven).unwrap());
+        joined(Source::Personal);
+        assert!(!speech().contains("Получилось"), "another page");
+        joined(Source::Max);
+        assert!(speech().contains("Получилось") && with(|w| w.s.max.proven).unwrap());
+        let shown = || with(|w| w.items.iter().any(|i| matches!(i, Item::Button(_, _, Act::Window(_), _)))).unwrap();
+        assert!(shown(), "the page shows that MAX is connected");
+        note(Source::Max, Some("нужно войти в MAX".into()));
+        assert!(with(|w| w.items.iter().any(|i| matches!(i, Item::Status(_, Some(false), _, t) if t.contains("войти")))).unwrap());
         close();
     }
 
     #[test]
-    fn a_silent_test_ends_with_advice() {
+    fn notifications_are_not_turned_off_for_nothing() {
         open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
-        let long_ago = Instant::now().checked_sub(PATIENCE * 2).unwrap();
-        with(|w| w.testing = Some((Source::Telegram, long_ago, false)));
-        assert!(with(Wizard::tick).unwrap().unwrap().contains("уведомления Windows"));
-        assert_eq!(with(Wizard::tick), Some(None), "once is enough");
-        note(Source::Telegram, Some("Telegram закрыт".into()));
-        assert!(speech().contains("Telegram закрыт"));
-        close();
-    }
-
-    #[test]
-    fn vk_and_max_in_one_browser_are_refused() {
-        let max = Watched { on: true, proven: false };
-        let s = Settings { personal: Watched::default(), max, max_browser: "chrome".into(), ..Default::default() };
-        open(HWND::default(), s, Default::default(), false).unwrap();
-        act(Act::Watch(Source::Personal));
-        act(Act::Test(Source::Personal));
-        assert!(speech().contains("не различу") && with(|w| !w.s.personal.on).unwrap());
-        act(Act::Browser(2));
-        act(Act::Watch(Source::Personal));
-        assert!(with(|w| w.s.personal.on).unwrap());
+        if !notices::are_off() {
+            act(Act::Notices);
+            assert!(speech().contains("Сначала") && !notices::are_off());
+        }
         close();
     }
 
@@ -1071,12 +996,12 @@ mod tests {
             let view = View {
                 s: &Settings::default(),
                 notes: &Default::default(),
-                browsers: &[0],
                 autostart: false,
+                notices: true,
+                limited: false,
                 typed: &typed,
                 speech: "",
                 busy: false,
-                by_bot: false,
             };
             let items = pages::build(Page::Mail, &view, &c, &fonts);
             c.draw(None, || pages::paint(&c, &fonts, &items, &view, &Stage::default(), None)).unwrap();

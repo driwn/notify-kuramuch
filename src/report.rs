@@ -1,24 +1,25 @@
 //! A text about the state of the program that an employee can copy and send. It must fit into one
 //! message of any messenger, and must not contain customers, addresses, passwords or keys.
 use crate::{
-    browser, clipboard,
+    clipboard,
     crash::{self, Crash, VERSION},
     inbox::Source,
     registry,
     settings::{self, Settings},
     text::{local_time, unix_now},
-    wizard,
+    web, wizard,
 };
 use std::mem::size_of;
 use windows::{
     core::{w, HSTRING},
     Win32::{
-        Foundation::HWND,
-        System::{ProcessStatus::*, Registry::HKEY_LOCAL_MACHINE, Threading::GetCurrentProcess},
+        Foundation::{CloseHandle, HWND},
+        System::{Diagnostics::ToolHelp::*, ProcessStatus::*, Registry::HKEY_LOCAL_MACHINE, Threading::*},
         UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
 };
 
+const NEW: &str = ", входа ещё не было";
 /// The shortest limit is that of MAX: 4000 characters.
 const LIMIT: usize = 3500;
 
@@ -32,6 +33,41 @@ pub fn private_bytes() -> i64 {
     let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size) };
     c.PrivateUsage as i64
+}
+
+/// A process and all it has started: how many, and MB in RAM not shared with others.
+pub fn family(root: u32) -> (usize, f64) {
+    if root == 0 {
+        return (0, 0.0);
+    }
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return (0, 0.0) };
+        let mut p = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut all = Vec::new();
+        let mut more = Process32FirstW(snap, &mut p).is_ok();
+        while more {
+            all.push((p.th32ProcessID, p.th32ParentProcessID));
+            more = Process32NextW(snap, &mut p).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        let mut mine = vec![root];
+        let mut next = 0;
+        while next < mine.len() {
+            let parent = mine[next];
+            next += 1;
+            mine.extend(all.iter().filter(|(id, of)| *of == parent && *id != parent).map(|(id, _)| *id));
+            mine.truncate(200);
+        }
+        let ram = mine.iter().map(|id| {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *id) else { return 0 };
+            // Older versions of Windows 10 do not tell the private part.
+            let mut c = PROCESS_MEMORY_COUNTERS_EX2::default();
+            let _ = GetProcessMemoryInfo(h, (&raw mut c).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32);
+            let _ = CloseHandle(h);
+            c.PrivateWorkingSetSize
+        });
+        (mine.len(), ram.sum::<usize>() as f64 / 1_048_576.0)
+    }
 }
 
 fn span(seconds: i64) -> String {
@@ -57,21 +93,19 @@ fn clean(line: &str) -> String {
 
 /// Every source: how it is watched and what is wrong. `notes` is None when no cat is running.
 fn sources(s: &Settings, notes: Option<&[Option<String>; Source::COUNT]>) -> String {
-    let through = |id: &str| browser::by_id(id).name;
-    let tested = |w: settings::Watched| if w.proven { "" } else { ", ещё не проверено" };
+    let window = |w: settings::Watched| w.on.then(|| format!("своё окно{}", if w.proven { "" } else { NEW }));
     let ways = Source::ALL.map(|source| {
         let way = match source {
-            Source::Personal => s.personal.on.then(|| format!("{}{}", through(&s.browser), tested(s.personal))),
+            Source::Personal => window(s.personal),
             Source::Community => s.community.as_ref().map(|_| "ключ".into()),
             Source::Mail => s.mail.as_ref().map(|_| "пароль".into()),
-            Source::Telegram if s.bot.is_some() => Some("бот".into()),
-            Source::Telegram => s.telegram.on.then(|| format!("уведомления{}", tested(s.telegram))),
-            Source::Max if s.max_browser.is_empty() => s.max.on.then(|| format!("программа{}", tested(s.max))),
-            Source::Max => s.max.on.then(|| format!("{}{}", through(&s.max_browser), tested(s.max))),
+            Source::Telegram => s.bot.as_ref().map(|_| "бот".into()),
+            Source::Max => window(s.max),
         };
         let state = match (&way, notes.map(|n| n[source as usize].as_deref())) {
             (None, _) => "не слежу".into(),
             (Some(way), None) => way.clone(),
+            (Some(way), Some(None)) if way.ends_with(NEW) => way.clone(),
             (Some(way), Some(None)) => format!("{way}, вижу"),
             (Some(way), Some(Some(note))) => format!("{way}, НЕ ВИЖУ: {}", clean(note)),
         };
@@ -124,6 +158,7 @@ fn compose(s: &Settings, notes: Option<&[Option<String>; Source::COUNT]>, list: 
         let memory = private_bytes() as f64 / 1_048_576.0;
         out += &format!("Работаю {}, память {memory:.1} МБ, окно настройки {window}\n", span(age.as_secs() as i64));
     }
+    out += &web::about().unwrap_or_default();
     out += &format!("\n{}\n{}\nЖурнал:\n", sources(s, notes), crashes(list));
     let room = LIMIT.saturating_sub(out.chars().count());
     out + &journal(log, room)
@@ -189,10 +224,10 @@ mod tests {
         for part in [
             VERSION,
             "Windows 1",
-            "VK: Chrome, вижу",
+            "VK: своё окно, вижу",
             "Почта: пароль, НЕ ВИЖУ: почта отказала: …@… is blocked",
             "Telegram: бот, вижу",
-            "MAX: программа, ещё не проверено, вижу",
+            "MAX: своё окно, входа ещё не было\n",
             "работал 2 ч 15 мин, код C0000005\nC0000005 d2d1.dll+1A",
             "panicked at src\\a.rs:1:\nindex 1 of …",
         ] {
@@ -208,8 +243,23 @@ mod tests {
         let log: String = (0..5000).map(|i| format!("{} Mail: line {i}\n", 1_798_299_957 + i)).collect();
         let t = compose(&full(), None, &vec![crash(&"x".repeat(1000)); 5], &log);
         assert!(t.chars().count() <= LIMIT && t.contains("line 4999") && !t.contains("line 1\n"), "{}", t.chars().count());
-        assert!(t.contains("VK: Chrome\n"), "nothing is claimed while no cat is running");
+        assert!(t.contains("VK: своё окно\n"), "nothing is claimed while no cat is running");
         assert!(compose(&Settings::default(), None, &[], "").contains("Вылетов не было"));
+    }
+
+    #[test]
+    fn own_memory_is_measured() {
+        let (count, mb) = family(std::process::id());
+        assert!(count >= 1 && mb > 0.1, "{count} {mb}");
+        assert_eq!(family(0).0, 0);
+    }
+
+    #[test]
+    #[ignore = "slow, run with: cargo test --release leak_family -- --ignored --nocapture"]
+    fn leak_family() {
+        crate::leak::check("process list", 70, crate::leak::NO_CACHE, || {
+            family(std::process::id());
+        });
     }
 
     #[test]

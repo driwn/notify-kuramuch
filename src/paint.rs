@@ -229,7 +229,8 @@ mod tests {
         use crate::report::{CLICK, COPIED, CRASHED};
         let p = Painter::new(1.0).unwrap();
         let place = layout(0, true).note.unwrap();
-        for note in [format!("{CRASHED}\n{CLICK}"), format!("Chrome закрыт, сообщения VK не вижу\n{CLICK}"), COPIED.into()] {
+        for note in [format!("{CRASHED}\n{CLICK}"), format!("Для MAX нужна программа Microsoft. Нажмите сюда, скачаю\n{CLICK}"), COPIED.into()]
+        {
             let (w, h) = p.measure(&note, &p.small, place.w - 28.0).unwrap();
             assert!(w <= place.w - 28.0 && h <= place.h, "{note}: {w} x {h}");
         }
@@ -268,6 +269,6 @@ mod tests {
     #[test]
     #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
     fn leak_blind() {
-        leak("blind", false, Pose::Blind, Some("Chrome закрыт, личку VK не вижу"), 160, 4000);
+        leak("blind", false, Pose::Blind, Some("Нужно войти в VK. Нажмите сюда"), 160, 4000);
     }
 }

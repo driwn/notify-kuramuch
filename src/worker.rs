@@ -6,10 +6,10 @@ use std::{
 };
 
 pub enum Event {
-    /// One new card.
-    Card(Card),
     /// All cards of the source: those missing here have been answered.
     Snapshot(Vec<Card>),
+    /// An account has been signed in to: its messages come from now on.
+    SignedIn,
     /// Why the source cannot be seen right now, or None when all is well.
     Problem(Option<String>),
 }
