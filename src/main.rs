@@ -530,7 +530,7 @@ fn menu(hwnd: HWND) -> Result<()> {
             });
         }
         AUTOSTART => settings::set_autostart(!auto),
-        EXIT => unsafe { PostQuitMessage(0) },
+        EXIT => close(),
         _ => {}
     }
     Ok(())
@@ -590,7 +590,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_DISPLAYCHANGE => {
             with_app(|a| a.place(a.corner));
         }
-        WM_ENDSESSION if wp.0 != 0 => log("Windows is closing"),
+        WM_CLOSE => close(),
+        WM_ENDSESSION if wp.0 != 0 => {
+            crash::closing();
+            log("Windows is closing");
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         _ => {
             with_app(|a| {
@@ -686,7 +690,13 @@ fn run() -> Result<()> {
         }
     }
     log("exit");
-    Ok(())
+    crash::leave()
+}
+
+/// The only way out: the menu, Alt+F4 and the task manager all come here.
+fn close() {
+    crash::closing();
+    unsafe { PostQuitMessage(0) };
 }
 
 fn main() {
