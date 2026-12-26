@@ -73,7 +73,7 @@ To read a report: check out the commit in its first line ("+" means there were u
 - **An activation context left on inside a window procedure kills the program** (0xC015000F, no panic in the log). The manifest in the exe makes such contexts unnecessary, do not bring them back.
 - **Mail.ru access type** must be «Полный доступ к Почте». Since 2026 some mailboxes get app passwords only with a paid Mail Space subscription.
 - **Labels and links of VK, Telegram and MAX in the setup** (`?act=tokens`, `settings?act=notify`, «Использовать уведомления Windows») come from docs and search, not from the logged-in pages. See `PLAN.md`.
-- **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. It fills about 4 MB of caches in steps at random moments and then stays under that ceiling, so growth in the first hour is not a leak. `leak.rs` has the measured limit. In session 0 the cat takes 8 to 12 MB, with the setup window open about 21 MB, mail adds 2 MB, opening links 1.5 MB. On the owner's PC a report showed 36.7 MB after 21 minutes; not explained yet, see `PLAN.md`.
+- **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. It fills about 4 MB of caches in steps at random moments and then stays under that ceiling, so growth in the first hour is not a leak. `leak.rs` has the measured limit. In session 0 the cat takes 8 to 12 MB (10 MB with the setup window open since 1.1.0, 21 MB before), mail adds 2 MB, opening links 1.5 MB. On the owner's PC a report showed 36.7 MB after 21 minutes; not explained yet, see `PLAN.md`.
 
 ## Rules
 
