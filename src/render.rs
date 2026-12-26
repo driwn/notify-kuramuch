@@ -56,8 +56,8 @@ fn samples(now: Instant) -> Vec<Card> {
         (Source::Personal, 0, "Анна Петрова", "Здравствуйте! Можно распечатать 20 листов? 😀"),
         (Source::Mail, 2, "Сергей", "Диплом, нужно сегодня до шести вечера, цветная печать на плотной бумаге, переплёт твёрдый"),
         (Source::Community, 5, "ООО «Очень длинное название заказчика»", "📎 макет визиток.pdf и ещё 2"),
-        (Source::Personal, 14, "Марина", "Вы работаете?"),
-        (Source::Mail, 80, "Игорь", "?"),
+        (Source::Telegram, 14, "Марина", "Вы работаете?"),
+        (Source::Max, 80, "Игорь", "?"),
         (Source::Community, 1500, "Олег", "👍🏻"),
     ]
     .into_iter()
@@ -69,7 +69,7 @@ fn samples(now: Instant) -> Vec<Card> {
         body: body.into(),
         at: now.checked_sub(Duration::from_secs(minutes * 60)).unwrap_or(now),
         url: String::new(),
-        alerted: false,
+        by_hand: false,
     })
     .collect()
 }

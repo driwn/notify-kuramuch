@@ -1,16 +1,12 @@
-//! Conversations of the VK community that wait for an answer, and alerts to the owner.
+//! Conversations of the VK community that wait for an answer.
 use crate::{
     http,
     inbox::{Card, Key, Source},
-    text::{instant_of, unix_now},
-    worker::{Event, Fail, Order, Res},
+    text::instant_of,
+    worker::{wait, Dismiss, Event, Fail, Res},
 };
 use serde_json::Value;
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::mpsc::Receiver,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::mpsc::Receiver, time::Duration};
 
 const POLL: Duration = Duration::from_secs(10);
 const VERSION: &str = "5.199";
@@ -21,8 +17,6 @@ pub struct Account {
     /// VK id of the community, 0 when not known yet.
     pub group: i64,
     pub name: String,
-    /// VK id of the owner, 0 when alerts are off.
-    pub owner: i64,
     /// Messages older than the connection are not shown.
     pub since: i64,
 }
@@ -53,7 +47,6 @@ fn answer(mut v: Value) -> Res<Value> {
     Err(match e["error_code"].as_i64().unwrap_or(0) {
         5 | 27 => Fail::slow("VK не принял ключ сообщества".into()),
         7 | 15 => Fail::slow("у ключа сообщества нет права на сообщения".into()),
-        901 | 902 => Fail::slow("владелец ещё не написал сообществу, тревогу не отправить".into()),
         code => Fail::new(format!("VK ответил ошибкой {code}: {}", e["error_msg"].as_str().unwrap_or("").chars().take(60).collect::<String>())),
     })
 }
@@ -71,41 +64,6 @@ pub fn check(api: &impl Api) -> Res<(i64, String)> {
     let found = group(api)?;
     api.call("messages.getConversations", &[("count", "1".into())])?;
     Ok(found)
-}
-
-/// The owner's id from a link, a short name or a number.
-pub fn owner_id(api: &impl Api, page: &str) -> Res<i64> {
-    let name = page.trim().trim_end_matches('/').rsplit('/').next().unwrap_or("").trim_start_matches('@');
-    let v = api.call("users.get", &[("user_ids", name.to_owned())])?;
-    v[0]["id"].as_i64().ok_or_else(|| Fail::new("не нашёл такую страницу VK".into()))
-}
-
-/// VK drops a message with the same `once` number, so it is safe to send it again.
-pub fn alert(api: &impl Api, owner: i64, once: i64, text: &str) -> Res<()> {
-    api.call("messages.send", &[("user_id", owner.to_string()), ("random_id", once.to_string()), ("message", text.to_owned())]).map(|_| ())
-}
-
-/// Alerts on their way to the owner.
-#[derive(Default)]
-struct Alerts {
-    unsent: VecDeque<(i64, String)>,
-    /// Why the last one was not delivered.
-    problem: Option<String>,
-}
-
-impl Alerts {
-    /// After a broken connection the alert waits for the next round, after a refusal it is dropped.
-    fn deliver(&mut self, api: &impl Api, owner: i64) {
-        while let Some((once, text)) = self.unsent.front() {
-            let sent = alert(api, owner, *once, text);
-            let again = sent.as_ref().is_err_and(|e| !e.is_refusal());
-            self.problem = sent.err().map(|e| e.text);
-            if again {
-                return;
-            }
-            self.unsent.pop_front();
-        }
-    }
 }
 
 enum State {
@@ -165,7 +123,7 @@ fn waiting(api: &impl Api, a: &Account, group: i64, resolved: &mut Resolved) -> 
     let mut cards = Vec::new();
     for item in v["items"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let (peer, last) = (item["conversation"]["peer"]["id"].as_i64().unwrap_or(0), &item["last_message"]);
-        if peer == 0 || peer == a.owner || last["date"].as_i64().unwrap_or(0) < a.since {
+        if peer == 0 || last["date"].as_i64().unwrap_or(0) < a.since {
             continue;
         }
         let last_id = last["id"].as_i64().unwrap_or(0);
@@ -191,17 +149,16 @@ fn waiting(api: &impl Api, a: &Account, group: i64, resolved: &mut Resolved) -> 
             body: describe(&m),
             at: instant_of(m["date"].as_i64().unwrap_or(0)),
             url: format!("https://vk.com/gim{group}?sel={peer}"),
-            alerted: false,
+            by_hand: false,
         });
     }
     Ok(cards)
 }
 
-pub fn watch(a: Account, orders: Receiver<Order>, emit: impl Fn(Event)) {
+pub fn watch(a: Account, orders: Receiver<Dismiss>, emit: impl Fn(Event)) {
     let api = Online(&a.token);
     let mut resolved = Resolved::new();
     let mut id = Some(a.group).filter(|g| *g != 0);
-    let mut alerts = Alerts::default();
     loop {
         let round = (|| {
             let group = match id {
@@ -212,8 +169,7 @@ pub fn watch(a: Account, orders: Receiver<Order>, emit: impl Fn(Event)) {
         })();
         let pause = match round {
             Ok(cards) => {
-                alerts.deliver(&api, a.owner);
-                emit(Event::Problem(alerts.problem.clone()));
+                emit(Event::Problem(None));
                 emit(Event::Snapshot(cards));
                 POLL
             }
@@ -222,13 +178,7 @@ pub fn watch(a: Account, orders: Receiver<Order>, emit: impl Fn(Event)) {
                 e.retry
             }
         };
-        let stop = Order::wait(&orders, pause, |order| {
-            if let Order::Alert(text) = order {
-                alerts.unsent.push_back((unix_now(), text));
-                alerts.deliver(&api, a.owner);
-            }
-        });
-        if stop {
+        if wait(&orders, pause, |_| {}) {
             return;
         }
     }
@@ -267,7 +217,7 @@ mod tests {
     }
 
     fn account() -> Account {
-        Account { token: "secret".into(), group: 42, name: String::new(), owner: 99, since: 1000 }
+        Account { token: "secret".into(), group: 42, name: String::new(), since: 1000 }
     }
 
     #[test]
@@ -277,7 +227,6 @@ mod tests {
                 talk(10, json!({ "id": 5, "date": 2000, "out": 0, "text": "Сколько стоит\nпечать?" })),
                 talk(11, json!({ "id": 6, "date": 2000, "out": 1, "admin_author_id": 7, "text": "Ответили" })),
                 talk(12, json!({ "id": 7, "date": 500, "out": 0, "text": "До подключения" })),
-                talk(99, json!({ "id": 8, "date": 2000, "out": 0, "text": "Владелец" })),
             ]),
             json!({}),
         );
@@ -313,38 +262,6 @@ mod tests {
         assert_eq!(describe(&json!({ "text": "", "attachments": [doc, { "type": "photo" }] })), "📎 диплом.pdf и ещё 1");
         assert_eq!(describe(&json!({ "text": "Вот", "attachments": [{ "type": "photo" }] })), "Вот 📷 Фото");
         assert_eq!(describe(&json!({})), "Новое сообщение");
-    }
-
-    /// Answers with the given VK error codes one after another, then accepts everything.
-    struct Refusing(RefCell<VecDeque<i64>>, RefCell<Vec<String>>);
-
-    impl Api for Refusing {
-        fn call(&self, _: &str, params: &[(&str, String)]) -> Res<Value> {
-            match self.0.borrow_mut().pop_front() {
-                Some(code) => answer(json!({ "error": { "error_code": code } })),
-                None => {
-                    self.1.borrow_mut().push(params[2].1.clone());
-                    Ok(json!(1))
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn alert_survives_a_broken_connection_but_not_a_refusal() {
-        let mut alerts = Alerts::default();
-        alerts.unsent.extend([(1, "first".into()), (2, "second".into())]);
-        let api = Refusing(RefCell::new([10, 901].into()), RefCell::default());
-        alerts.deliver(&api, 99);
-        assert_eq!((alerts.unsent.len(), alerts.problem.is_some()), (2, true), "a server error: both wait");
-        alerts.deliver(&api, 99);
-        assert_eq!(*api.1.borrow(), ["second"], "the owner refused the first one");
-        assert!(alerts.unsent.is_empty() && alerts.problem.is_none());
-
-        alerts.unsent.push_back((3, "third".into()));
-        alerts.deliver(&Refusing(RefCell::new([901].into()), RefCell::default()), 99);
-        alerts.deliver(&api, 99);
-        assert!(alerts.problem.is_some(), "the refusal stays visible until an alert gets through");
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The browser that shows personal VK messages, and its notification settings.
-use crate::registry::*;
+//! Browsers that show messages of VK and MAX, and their notification settings.
+use crate::{inbox::Source, registry::*, toasts::Origin};
 use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
@@ -9,7 +9,40 @@ use windows::{
     },
 };
 
-const SITES: [&str; 3] = ["https://vk.com", "https://vk.ru", "https://web.vk.me"];
+/// A messenger opened in a browser.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Site {
+    Vk,
+    Max,
+}
+
+impl Site {
+    /// Word for the command line.
+    pub fn id(self) -> &'static str {
+        if self == Site::Vk {
+            "vk"
+        } else {
+            "max"
+        }
+    }
+
+    pub fn chats(self) -> &'static str {
+        if self == Site::Vk {
+            "https://vk.com/im"
+        } else {
+            "https://web.max.ru"
+        }
+    }
+
+    fn addresses(self) -> &'static [&'static str] {
+        if self == Site::Vk {
+            &["https://vk.com", "https://vk.ru", "https://web.vk.me"]
+        } else {
+            &["https://web.max.ru", "https://max.ru"]
+        }
+    }
+}
+
 const LIST: &str = "NotificationsAllowedForUrls";
 const DEFAULT: &str = "DefaultNotificationsSetting";
 const BLOCK: u32 = 2;
@@ -71,13 +104,19 @@ impl Browser {
         self.marks.iter().any(|m| app.contains(m))
     }
 
+    /// Notifications of this browser as messages of a site.
+    pub fn origin(&self, site: Site) -> Origin {
+        let source = if site == Site::Vk { Source::Personal } else { Source::Max };
+        Origin { source, name: self.name, process: self.process, marks: self.marks, page: Some(site.chats()) }
+    }
+
     pub fn can_be_set_up(&self) -> bool {
         self.policy.is_some()
     }
 
-    /// VK is already on the list of allowed sites.
-    pub fn is_set_up(&self) -> bool {
-        self.policy.is_some_and(|p| listed(HKEY_LOCAL_MACHINE, p).iter().any(|(_, site)| site == SITES[0]))
+    /// The site is already on the list of allowed ones.
+    pub fn is_set_up(&self, site: Site) -> bool {
+        self.policy.is_some_and(|p| listed(HKEY_LOCAL_MACHINE, p).iter().any(|(_, s)| s == site.addresses()[0]))
     }
 
     /// Opens a page in this browser, whatever the default one is.
@@ -91,27 +130,27 @@ impl Browser {
         }
     }
 
-    /// Allows notifications from VK only. Needs administrator rights.
-    pub fn allow_only_vk(&self) -> bool {
-        self.policy.is_some_and(|p| allow(HKEY_LOCAL_MACHINE, p, self.id))
+    /// Allows notifications from this site only. Needs administrator rights.
+    pub fn allow_only(&self, site: Site) -> bool {
+        self.policy.is_some_and(|p| allow(HKEY_LOCAL_MACHINE, p, self.id, site))
     }
 
-    /// Removes VK from the list and the ban on other sites, if the ban was ours.
+    /// Removes our sites from the list and the ban on others, if the ban was ours.
     pub fn restore(&self) -> bool {
         self.policy.is_some_and(|p| restore(HKEY_LOCAL_MACHINE, p, self.id))
     }
+}
 
-    /// Turns notifications of this browser on in Windows itself. No administrator rights needed.
-    pub fn enable_in_windows(&self) {
-        let user = HKEY_CURRENT_USER;
-        if get_number(user, TOASTS, "ToastEnabled") == Some(0) {
-            set_number(user, TOASTS, "ToastEnabled", 1);
-        }
-        for app in subkeys(user, TOAST_APPS).into_iter().filter(|a| self.owns(a)) {
-            let path = format!("{TOAST_APPS}\\{app}");
-            if get_number(user, &path, "Enabled") == Some(0) {
-                set_number(user, &path, "Enabled", 1);
-            }
+/// Turns notifications of this program on in Windows itself. No administrator rights needed.
+pub fn enable_in_windows(origin: &Origin) {
+    let user = HKEY_CURRENT_USER;
+    if get_number(user, TOASTS, "ToastEnabled") == Some(0) {
+        set_number(user, TOASTS, "ToastEnabled", 1);
+    }
+    for app in subkeys(user, TOAST_APPS).into_iter().filter(|a| origin.owns(a)) {
+        let path = format!("{TOAST_APPS}\\{app}");
+        if get_number(user, &path, "Enabled") == Some(0) {
+            set_number(user, &path, "Enabled", 1);
         }
     }
 }
@@ -121,10 +160,10 @@ fn listed(root: HKEY, policy: &str) -> Vec<(u32, String)> {
     (1..=200).filter_map(|i| Some((i, get_text(root, &path, &i.to_string())?))).collect()
 }
 
-fn allow(root: HKEY, policy: &str, id: &str) -> bool {
+fn allow(root: HKEY, policy: &str, id: &str, site: Site) -> bool {
     let path = format!("{policy}\\{LIST}");
     let mut ok = true;
-    for site in SITES {
+    for site in site.addresses() {
         let now = listed(root, policy);
         if now.iter().all(|(_, v)| v != site) {
             let free = (1..).find(|i| now.iter().all(|(n, _)| n != i)).unwrap_or(1);
@@ -141,7 +180,7 @@ fn restore(root: HKEY, policy: &str, id: &str) -> bool {
     let path = format!("{policy}\\{LIST}");
     let mut ok = true;
     for (i, site) in listed(root, policy) {
-        if SITES.contains(&site.as_str()) {
+        if [Site::Vk, Site::Max].iter().any(|s| s.addresses().contains(&site.as_str())) {
             ok &= delete(root, &path, &i.to_string());
         }
     }
@@ -174,9 +213,10 @@ mod tests {
         let id = format!("test{}", std::process::id());
         set_text(user, &list, "1", "https://bank.example");
 
-        assert!(allow(user, &policy, &id));
-        assert!(allow(user, &policy, &id), "the second time changes nothing");
-        assert_eq!(listed(user, &policy).len(), 1 + SITES.len());
+        assert!(allow(user, &policy, &id, Site::Vk));
+        assert!(allow(user, &policy, &id, Site::Vk), "the second time changes nothing");
+        assert_eq!(listed(user, &policy).len(), 1 + Site::Vk.addresses().len());
+        assert!(allow(user, &policy, &id, Site::Max));
         assert_eq!(get_number(user, &policy, DEFAULT), Some(BLOCK));
 
         assert!(restore(user, &policy, &id));
@@ -184,7 +224,7 @@ mod tests {
         assert_eq!(get_number(user, &policy, DEFAULT), None);
 
         set_number(user, &policy, DEFAULT, 1);
-        assert!(allow(user, &policy, &id) && restore(user, &policy, &id));
+        assert!(allow(user, &policy, &id, Site::Max) && restore(user, &policy, &id));
         assert_eq!(get_number(user, &policy, DEFAULT), Some(1), "a default set by someone else stays");
 
         let _ = unsafe { RegDeleteTreeW(user, &HSTRING::from(base)) };

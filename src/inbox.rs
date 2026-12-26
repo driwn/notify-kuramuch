@@ -1,4 +1,4 @@
-//! Cards waiting for an answer, the cat's mood, sounds and alerts. No Windows calls here.
+//! Cards waiting for an answer, the cat's mood and sounds. No Windows calls here.
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -16,16 +16,23 @@ pub enum Source {
     /// VK community, seen through the VK API.
     Community,
     Mail,
+    /// Personal Telegram, seen by the owner's bot or through notifications of Telegram Desktop.
+    Telegram,
+    /// Personal chats of the MAX messenger, seen through notifications of its program.
+    Max,
 }
 
 impl Source {
-    pub const ALL: [Source; 3] = [Source::Personal, Source::Community, Source::Mail];
+    pub const COUNT: usize = 5;
+    pub const ALL: [Source; Source::COUNT] = [Source::Personal, Source::Community, Source::Mail, Source::Telegram, Source::Max];
 
     pub fn label(self) -> &'static str {
         match self {
-            Source::Personal => "Личка",
-            Source::Community => "Группа",
+            Source::Personal => "VK",
+            Source::Community => "Группа VK",
             Source::Mail => "Почта",
+            Source::Telegram => "Telegram",
+            Source::Max => "MAX",
         }
     }
 }
@@ -45,8 +52,8 @@ pub struct Card {
     pub body: String,
     pub at: Instant,
     pub url: String,
-    /// The owner has been told about it.
-    pub alerted: bool,
+    /// Nobody will tell when it is answered, so it leaves as soon as it is clicked.
+    pub by_hand: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,7 +106,6 @@ impl Inbox {
                 Some(before) => {
                     news |= before.version != card.version;
                     card.at = before.at.min(card.at);
-                    card.alerted = before.alerted;
                 }
                 None => news = true,
             }
@@ -111,8 +117,8 @@ impl Inbox {
     pub fn dismiss(&mut self, key: Key) {
         if let Some(i) = self.cards.iter().position(|c| c.key == key) {
             let card = self.cards.remove(i);
-            // Personal ones are removed from Windows instead.
-            if key.source != Source::Personal {
+            // The others are removed where they come from.
+            if !card.by_hand {
                 self.dismissed.insert((key, card.version));
             }
         }
@@ -167,21 +173,6 @@ impl Inbox {
         }
         due
     }
-
-    /// A message for the owner about customers who have waited too long. Each card is reported once.
-    pub fn alert(&mut self, now: Instant, point: &str) -> Option<String> {
-        let late: Vec<String> = self
-            .cards
-            .iter_mut()
-            .filter(|c| !c.alerted && now.saturating_duration_since(c.at) >= ANGRY)
-            .map(|c| {
-                c.alerted = true;
-                format!("• {} ({}), {}", c.title, c.key.source.label().to_lowercase(), ago(now.saturating_duration_since(c.at)))
-            })
-            .collect();
-        let point = if point.trim().is_empty() { "Копицентр" } else { point.trim() };
-        (!late.is_empty()).then(|| format!("{point}: заказчику долго не отвечают\n{}", late.join("\n")))
-    }
 }
 
 pub fn ago(age: Duration) -> String {
@@ -198,7 +189,9 @@ mod tests {
     use super::*;
 
     fn card(source: Source, id: u64, version: u64, at: Instant) -> Card {
-        Card { key: Key { source, id }, version, title: format!("Имя{id}"), body: String::new(), at, url: String::new(), alerted: false }
+        Card {
+            key: Key { source, id }, version, title: format!("Имя{id}"), body: String::new(), at, url: String::new(), by_hand: source == Personal
+        }
     }
     fn min(m: u64) -> Duration {
         Duration::from_secs(m * 60)
@@ -294,18 +287,6 @@ mod tests {
         assert!(i.ring(t + min(4)));
         i.dismiss(Key { source: Personal, id: 1 });
         assert!(!i.ring(t + min(30)));
-    }
-
-    #[test]
-    fn owner_hears_about_each_customer_once() {
-        let t = Instant::now();
-        let mut i = Inbox::default();
-        i.replace(Mail, vec![card(Mail, 1, 0, t)]);
-        assert_eq!(i.alert(t + min(9), "Ленина 5"), None);
-        let text = i.alert(t + min(10), "Ленина 5").unwrap();
-        assert_eq!(text, "Ленина 5: заказчику долго не отвечают\n• Имя1 (почта), 10 мин");
-        i.replace(Mail, vec![card(Mail, 1, 0, t)]);
-        assert_eq!(i.alert(t + min(11), "Ленина 5"), None);
     }
 
     #[test]

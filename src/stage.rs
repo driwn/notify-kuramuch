@@ -213,7 +213,7 @@ mod tests {
 
     fn card(id: u64) -> Card {
         let key = Key { source: Source::Personal, id };
-        Card { key, version: 0, title: String::new(), body: String::new(), at: Instant::now(), url: String::new(), alerted: false }
+        Card { key, version: 0, title: String::new(), body: String::new(), at: Instant::now(), url: String::new(), by_hand: false }
     }
 
     fn play(s: &mut Stage, seconds: f32, fps: f32, cards: &[Card], pose: Pose) {

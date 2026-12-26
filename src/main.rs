@@ -4,7 +4,6 @@
 mod browser;
 mod canvas;
 mod community;
-mod guide;
 mod http;
 mod inbox;
 mod layout;
@@ -18,12 +17,14 @@ mod render;
 mod secrets;
 mod settings;
 mod stage;
+mod telegram;
 mod text;
 mod toasts;
 mod tray;
 mod wizard;
 mod worker;
 
+use browser::{Browser, Site};
 use inbox::{Inbox, Source};
 use layout::{clamp_corner, Hit, CAT_H, CAT_W};
 use paint::Painter;
@@ -46,7 +47,7 @@ use windows::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
-use worker::{Event, Order};
+use worker::{Dismiss, Event};
 
 const WM_EVENT: u32 = WM_APP + 1;
 /// Sent by a second copy of the program before it leaves: the user is looking for the cat.
@@ -63,6 +64,15 @@ struct Press {
     moved: bool,
 }
 
+/// What the setup window wants to know.
+#[derive(Default)]
+struct News {
+    /// When notifications came.
+    caught: Vec<(Source, Instant)>,
+    /// Sources that have become visible or invisible.
+    notes: Vec<(Source, Option<String>)>,
+}
+
 struct App {
     hwnd: HWND,
     painter: Painter,
@@ -72,10 +82,10 @@ struct App {
     corner: (i32, i32),
     press: Option<Press>,
     /// Why a source cannot be seen, in the order of Source::ALL.
-    notes: [Option<String>; 3],
-    workers: [Option<Sender<Order>>; 3],
+    notes: [Option<String>; Source::COUNT],
+    workers: [Option<Sender<Dismiss>>; Source::COUNT],
     /// Events of threads started with older settings are ignored.
-    generation: [u32; 3],
+    generation: [u32; Source::COUNT],
     events_in: Sender<(u32, Source, Event)>,
     events: Receiver<(u32, Source, Event)>,
     dismissed: String,
@@ -115,9 +125,20 @@ impl App {
         };
         let s = &self.settings;
         match source {
-            Source::Personal if s.personal => {
-                let browser = browser::by_id(&s.browser);
-                std::thread::spawn(move || toasts::watch(browser, inbound, emit));
+            Source::Personal if s.personal.on => {
+                let origin = browser::by_id(&s.browser).origin(Site::Vk);
+                std::thread::spawn(move || toasts::watch(origin, inbound, emit));
+            }
+            Source::Telegram if s.bot.is_some() => {
+                let account = s.bot.clone();
+                std::thread::spawn(move || account.map(|a| telegram::watch(a, inbound, emit)));
+            }
+            Source::Telegram if s.telegram.on => {
+                std::thread::spawn(move || toasts::watch(toasts::TELEGRAM, inbound, emit));
+            }
+            Source::Max if s.max.on => {
+                let origin = if s.max_browser.is_empty() { toasts::MAX } else { browser::by_id(&s.max_browser).origin(Site::Max) };
+                std::thread::spawn(move || toasts::watch(origin, inbound, emit));
             }
             Source::Community if s.community.is_some() => {
                 let account = s.community.clone();
@@ -132,18 +153,17 @@ impl App {
         self.workers[i] = Some(orders);
     }
 
-    /// Returns what the setup window wants to know: when a new personal message came, changed notes.
-    fn take_events(&mut self) -> (Option<Instant>, Vec<(Source, Option<String>)>) {
-        let (mut caught, mut notes) = (None, Vec::new());
+    fn take_events(&mut self) -> News {
+        let mut news = News::default();
         while let Ok((generation, source, event)) = self.events.try_recv() {
             if generation != self.generation[source as usize] {
                 continue;
             }
             match event {
                 Event::Card(card) => {
-                    caught = caught.max(Some(card.at));
-                    if !self.settings.proven {
-                        self.settings.proven = true;
+                    news.caught.push((source, card.at));
+                    if let Some(w) = self.settings.watched(source).filter(|w| !w.proven) {
+                        w.proven = true;
                         settings::save(&self.settings);
                     }
                     self.inbox.add(card);
@@ -158,13 +178,13 @@ impl App {
                     if *place != note {
                         log(&format!("{source:?}: {}", note.as_deref().unwrap_or("ok")));
                         *place = note.clone();
-                        notes.push((source, note));
+                        news.notes.push((source, note));
                     }
                 }
             }
         }
         self.ring();
-        (caught, notes)
+        news
     }
 
     fn after_change(&mut self, had_cards: bool) {
@@ -182,8 +202,9 @@ impl App {
         let mut lines: Vec<String> =
             self.notes.iter().flatten().map(|n| n.chars().take(1).flat_map(char::to_uppercase).chain(n.chars().skip(1)).collect()).collect();
         if lines.len() > 2 {
+            let others = lines.len() - 1;
             lines.truncate(1);
-            lines.push("И ещё два источника не вижу".into());
+            lines.push(format!("И ещё не вижу: {others}. Подробности в настройках"));
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
@@ -235,12 +256,6 @@ impl App {
         self.tray.show(pose, self.inbox.cards.len(), note.as_deref());
         // Other topmost windows may have covered the cat.
         let _ = unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
-        let tell = self.settings.community.as_ref().is_some_and(|c| c.owner != 0);
-        if let (true, Some(orders)) = (tell, &self.workers[Source::Community as usize]) {
-            if let Some(text) = self.inbox.alert(now, &self.settings.point) {
-                let _ = orders.send(Order::Alert(text));
-            }
-        }
     }
 
     /// Hands the picture to Windows; only the changed part when just the cat has moved.
@@ -300,8 +315,8 @@ impl App {
         }
     }
 
-    /// Returns the page to open.
-    fn release(&mut self, lp: LPARAM) -> Option<String> {
+    /// Returns the page or the program to open, and the browser if it must be a certain one.
+    fn release(&mut self, lp: LPARAM) -> Option<(String, Option<&'static Browser>)> {
         let p = self.press.take()?;
         if p.moved {
             self.settings.corner = Some(self.corner);
@@ -316,24 +331,39 @@ impl App {
         };
         let card = self.inbox.cards.get(index)?;
         let (key, url) = (card.key, card.url.clone());
-        // Personal messages leave on click like on a phone. The others leave by themselves once answered.
-        if !open || key.source == Source::Personal {
+        // Notifications leave on click like on a phone. The others leave by themselves once answered.
+        if !open || card.by_hand {
             self.inbox.dismiss(key);
             if let Some(orders) = &self.workers[key.source as usize] {
-                let _ = orders.send(Order::Dismiss(key));
+                let _ = orders.send(Dismiss(key));
             }
             self.after_change(true);
         }
-        open.then_some(url)
+        // Where the employees are logged in, whatever the default browser is.
+        let s = &self.settings;
+        let browser = match key.source {
+            Source::Personal | Source::Community if s.personal.on => Some(browser::by_id(&s.browser)),
+            Source::Max if !s.max_browser.is_empty() => Some(browser::by_id(&s.max_browser)),
+            _ => None,
+        };
+        (open && !url.is_empty()).then_some((url, browser))
     }
 
     fn apply(&mut self, new: Settings) {
         let corner = self.settings.corner;
-        let proven = new.proven || (self.settings.proven && self.settings.browser == new.browser);
-        let old = std::mem::replace(&mut self.settings, Settings { corner, proven, ..new });
+        let old = std::mem::replace(&mut self.settings, Settings { corner, ..new });
         settings::save(&self.settings);
         let s = &self.settings;
-        let changed = [(s.personal, &s.browser) != (old.personal, &old.browser), s.community != old.community, s.mail != old.mail];
+        let changed = [
+            (s.personal.on, &s.browser) != (old.personal.on, &old.browser),
+            s.community != old.community,
+            s.mail != old.mail,
+            (s.telegram.on, &s.bot) != (old.telegram.on, &old.bot),
+            (s.max.on, &s.max_browser) != (old.max.on, &old.max_browser),
+        ];
+        if s.bot != old.bot {
+            telegram::forget();
+        }
         for source in Source::ALL.into_iter().filter(|s| changed[*s as usize]) {
             self.start(source);
         }
@@ -363,9 +393,9 @@ fn default_corner() -> (i32, i32) {
     }
 }
 
-fn open_settings(hwnd: HWND) {
+fn open_settings(hwnd: HWND, help: bool) {
     if let Some((s, notes)) = with_app(|a| (a.settings.clone(), a.notes.clone())) {
-        if let Err(e) = wizard::open(hwnd, s, notes) {
+        if let Err(e) = wizard::open(hwnd, s, notes, help) {
             log(&format!("settings window: {e}"));
         }
     }
@@ -384,7 +414,7 @@ fn menu(hwnd: HWND) -> Result<()> {
     const SMOOTH: usize = 3;
     const AUTOSTART: usize = 4;
     const EXIT: usize = 5;
-    const GUIDE: usize = 6;
+    const HELP: usize = 6;
     const HOME: usize = 7;
     let (sound, smooth) = with_app(|a| (a.settings.sound, a.settings.smooth)).unwrap_or((true, true));
     let auto = settings::autostart();
@@ -395,7 +425,7 @@ fn menu(hwnd: HWND) -> Result<()> {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("Мистер Курамыч"))?;
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(m, MF_STRING, SETTINGS, w!("Настройки…"))?;
-        AppendMenuW(m, MF_STRING, GUIDE, w!("Инструкция"))?;
+        AppendMenuW(m, MF_STRING, HELP, w!("Помощь"))?;
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(m, MF_STRING, HOME, w!("Вернуть кота в угол экрана"))?;
         AppendMenuW(m, mark(sound), SOUND, w!("Звук"))?;
@@ -409,7 +439,8 @@ fn menu(hwnd: HWND) -> Result<()> {
         id
     };
     match chosen {
-        SETTINGS => open_settings(hwnd),
+        SETTINGS => open_settings(hwnd, false),
+        HELP => open_settings(hwnd, true),
         SOUND | SMOOTH => {
             with_app(|a| {
                 let flag = if chosen == SOUND { &mut a.settings.sound } else { &mut a.settings.smooth };
@@ -420,7 +451,6 @@ fn menu(hwnd: HWND) -> Result<()> {
                 wizard::sync(sound, smooth);
             }
         }
-        GUIDE => guide::open(),
         HOME => {
             with_app(|a| {
                 a.place(default_corner());
@@ -442,15 +472,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_EVENT => {
             // The setup window is told outside of the borrow: it redraws itself at once.
-            if let Some((caught, notes)) = with_app(App::take_events) {
-                if let Some(at) = caught {
-                    wizard::caught(at);
-                }
-                notes.into_iter().for_each(|(source, note)| wizard::note(source, note));
+            if let Some(news) = with_app(App::take_events) {
+                news.caught.into_iter().for_each(|(source, at)| wizard::caught(source, at));
+                news.notes.into_iter().for_each(|(source, note)| wizard::note(source, note));
             }
         }
         WM_TRAY => match lp.0 as u32 & 0xFFFF {
-            WM_LBUTTONUP => open_settings(hwnd),
+            WM_LBUTTONUP => open_settings(hwnd, false),
             WM_RBUTTONUP => {
                 if let Err(e) = menu(hwnd) {
                     log(&format!("menu: {e}"));
@@ -458,7 +486,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             _ => {}
         },
-        WM_HELLO => open_settings(hwnd),
+        WM_HELLO => open_settings(hwnd, false),
         wizard::WM_SETTINGS => {
             let new = *unsafe { Box::from_raw(lp.0 as *mut Settings) };
             with_app(|a| a.apply(new));
@@ -470,11 +498,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             with_app(App::drag);
         }
         WM_LBUTTONUP => {
-            let url = with_app(|a| a.release(lp)).flatten();
+            let page = with_app(|a| a.release(lp)).flatten();
             unsafe {
                 let _ = ReleaseCapture();
-                if let Some(url) = url {
-                    ShellExecuteW(hwnd, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                match page {
+                    Some((url, Some(browser))) => browser.open(&url),
+                    Some((url, None)) => {
+                        ShellExecuteW(hwnd, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    }
+                    None => {}
                 }
             }
         }
@@ -538,9 +570,9 @@ fn run() -> Result<()> {
             settings,
             inbox: Inbox::default(),
             press: None,
-            notes: [None, None, None],
-            workers: [None, None, None],
-            generation: [0; 3],
+            notes: Default::default(),
+            workers: Default::default(),
+            generation: Default::default(),
             events_in,
             events,
             dismissed: settings::load_dismissed(),
@@ -560,7 +592,7 @@ fn run() -> Result<()> {
         APP.with(|a| *a.borrow_mut() = Some(app));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if first_run {
-            open_settings(hwnd);
+            open_settings(hwnd, false);
         }
 
         let mut msg = MSG::default();
@@ -582,7 +614,8 @@ fn main() {
     let ok = |done: bool| if done { Ok(()) } else { Err(Error::from(E_FAIL)) };
     let result = match arg(0) {
         // Run with administrator rights by the settings window.
-        "--allow-vk" => ok(browser::by_id(arg(1)).allow_only_vk()),
+        "--allow-vk" => ok(browser::by_id(arg(1)).allow_only(Site::Vk)),
+        "--allow-max" => ok(browser::by_id(arg(1)).allow_only(Site::Max)),
         "--restore" => ok(browser::by_id(arg(1)).restore()),
         // For developers: pictures of the cat and of the settings window.
         "--render" => render::scenes(arg(1), arg(2).parse().unwrap_or(1.0)),

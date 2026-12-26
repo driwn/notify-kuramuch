@@ -2,7 +2,7 @@
 use crate::{
     inbox::{Card, Key, Source},
     text::*,
-    worker::{Event, Fail, Order, Res},
+    worker::{wait, Dismiss, Event, Fail, Res},
 };
 use schannel::{
     schannel_cred::{Direction, SchannelCred},
@@ -225,7 +225,7 @@ fn waiting(inbox: &Folder, sent: &Folder, a: &Account) -> Vec<Card> {
             body: if l.subject.trim().is_empty() { "Письмо без темы".into() } else { l.subject.clone() },
             at: instant_of(l.at),
             url: WEB.into(),
-            alerted: false,
+            by_hand: false,
         })
         .collect()
 }
@@ -246,7 +246,7 @@ pub fn check(a: &Account) -> Res<()> {
     imap.run("EXAMINE INBOX").map(|_| ())
 }
 
-fn session<S: Read + Write>(imap: &mut Imap<S>, a: &Account, orders: &Receiver<Order>, emit: &impl Fn(Event)) -> Res<()> {
+fn session<S: Read + Write>(imap: &mut Imap<S>, a: &Account, orders: &Receiver<Dismiss>, emit: &impl Fn(Event)) -> Res<()> {
     imap.login(a)?;
     let sent_name = imap.sent_folder()?;
     let (mut inbox, mut sent) = (Folder::default(), Folder::default());
@@ -258,19 +258,19 @@ fn session<S: Read + Write>(imap: &mut Imap<S>, a: &Account, orders: &Receiver<O
         }
         emit(Event::Problem(None));
         emit(Event::Snapshot(waiting(&inbox, &sent, a)));
-        if Order::wait(orders, POLL, |_| {}) {
+        if wait(orders, POLL, |_| {}) {
             return Ok(());
         }
     }
 }
 
-pub fn watch(a: Account, orders: Receiver<Order>, emit: impl Fn(Event)) {
+pub fn watch(a: Account, orders: Receiver<Dismiss>, emit: impl Fn(Event)) {
     loop {
         match connect().and_then(|mut imap| session(&mut imap, &a, &orders, &emit)) {
             Ok(()) => return,
             Err(e) => {
                 emit(Event::Problem(Some(e.text.clone())));
-                if Order::wait(&orders, e.retry, |_| {}) {
+                if wait(&orders, e.retry, |_| {}) {
                     return;
                 }
             }
@@ -370,7 +370,7 @@ mod tests {
 
     /// Runs one polling round and returns the shown letters, newest uid last.
     fn round(m: &Rc<RefCell<Mailbox>>) -> Vec<(String, String)> {
-        let (stop, orders): (Sender<Order>, _) = channel();
+        let (stop, orders): (Sender<Dismiss>, _) = channel();
         drop(stop);
         let shown = RefCell::new(Vec::new());
         session(&mut open(m), &account("pa\"ss"), &orders, &|e| {

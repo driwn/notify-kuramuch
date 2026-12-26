@@ -1,6 +1,6 @@
 # Mister Kuramych
 
-A desktop cat for the PCs of two copy centers (Windows 10/11, weak hardware). It shows customer messages nobody has answered yet: personal VK, VK community, Mail.ru. Rust, no UI framework, one exe. `README.md` (Russian) is for the owner, `docs/guide.html` (Russian, built into the exe) for employees who have never set up anything, open work is in `PLAN.md`.
+A desktop cat for the PCs of two copy centers (Windows 10/11, weak hardware). It shows customer messages nobody has answered yet: personal VK, VK community, Mail.ru, Telegram, MAX. Rust, no UI framework, one exe. `README.md` (Russian) is for the owner; employees, who have never set up anything, have all their instructions on the help pages of the setup window; open work is in `PLAN.md`.
 
 ## Commands
 
@@ -17,7 +17,7 @@ kuramych.exe --render-motion out.bmp [scale]   # frames of every change of mood
 kuramych.exe --render-fury out.bmp [scale]     # the run with fire
 kuramych.exe --render-setup folder [scale]     # every page of the setup window
 kuramych.exe --render-icon assets/kuramych.ico # the icon, from the cat's face
-powershell -File docs/pictures.ps1             # redraws docs/img, then build again: the guide contains them
+powershell -File docs/pictures.ps1             # redraws docs/img for the README
 ```
 
 Look at the pictures after any change in `paint.rs`, `stage.rs` or `pages.rs`. The leak tests measure the whole process: run several at once only as separate processes.
@@ -29,35 +29,40 @@ Claude's commands run in Windows session 0: no visible windows, no toasts, no sc
 | File | What it does |
 |---|---|
 | `main.rs` | window, mouse, menu, timer, starts one thread per source |
-| `inbox.rs` | cards, waiting time, mood, sounds, alerts to the owner; no Windows calls |
+| `inbox.rs` | cards, waiting time, mood, sounds; no Windows calls |
 | `stage.rs` | motion between states, time-based; no Windows calls |
 | `layout.rs` | where things are and what was clicked; no Windows calls |
 | `canvas.rs` | Direct2D surface: shapes, text, one shared brush |
 | `paint.rs` | the cat, the cards, the fire, the icon |
-| `toasts.rs` | personal VK, through Windows notifications of the browser |
-| `community.rs` | VK community, through the VK API; alerts to the owner |
+| `toasts.rs` | personal VK, Telegram and MAX through Windows notifications of the browser or the program |
+| `telegram.rs` | Telegram through a bot of the owner in Secretary (Business) Mode |
+| `community.rs` | VK community, through the VK API |
 | `mail.rs` | Mail.ru over IMAP |
 | `worker.rs` | messages between the window and the threads, kinds of failures |
-| `pages.rs` | setup window: texts, layout and drawing of its pages |
+| `pages.rs` | setup window: texts, layout and drawing of its setup and help pages |
 | `wizard.rs` | setup window: input, checks in the background, saving after each success |
-| `tray.rs`, `guide.rs` | icon next to the clock; opens the guide |
-| `browser.rs` | browser policies: notifications from VK only, and undo |
+| `tray.rs` | icon next to the clock |
+| `browser.rs` | browser policies: notifications from VK or MAX only, and undo |
 | `settings.rs`, `secrets.rs`, `registry.rs` | `%APPDATA%\Kotik`, DPAPI, registry |
 | `http.rs`, `text.rs` | HTTPS POST; dates and mail headers |
 | `render.rs`, `leak.rs` | pictures for developers; test helper |
-| `build.rs`, `assets/` | puts the icon, manifest, version and the guide with its pictures into the exe |
+| `build.rs`, `assets/` | puts the icon, manifest and version into the exe |
 
-A source thread sends `Event::Card` (personal: one new card) or `Event::Snapshot` (community, mail: everything that waits; what is missing has been answered). Never send a snapshot after a failure, or waiting customers would vanish. Threads end when the window drops their sender; events of old threads are ignored by the generation number of their source. New settings restart only the sources they change.
+A source thread sends `Event::Card` (notifications: one new card) or `Event::Snapshot` (community, mail, Telegram bot: everything that waits; what is missing has been answered). `Card::by_hand` marks cards whose answer cannot be seen: they leave on click. Never send a snapshot after a failure, or waiting customers would vanish. Threads end when the window drops their sender; events of old threads are ignored by the generation number of their source. New settings restart only the sources they change.
 
 ## Facts that cost time to find
 
-- **Personal VK has no API.** VK does not give the `messages` right to new apps, hence the browser notifications. A notification does not say which site sent it, hence the policy that allows only VK.
+- **Personal VK has no API.** VK does not give the `messages` right to new apps, hence the browser notifications. A notification does not say which site sent it, hence the policy that allows only one site, and hence VK and MAX must be in different browsers (`Settings::clash`).
+- **Telegram Desktop** shows its own popups by default; Windows notifications must be turned on in its settings. It has no link that opens a chat with a person without a public name.
+- **Telegram bot**: Business Mode must be on in BotFather, then the owner adds the bot in «Автоматизация чатов». Every update comes once and is kept by Telegram for a day, so waiting chats are saved (encrypted) in `telegram.txt`. The docs do not say outright that the owner's own messages reach the bot, hence `sees_answers`. After a quiet week update numbers may start lower, so the offset is dropped once everything is confirmed.
+- **Telegram works in the shops only through a VPN or proxy.** WinHTTP uses the system proxy; a proxy set inside Telegram does not help the bot.
+- **MAX has no API for personal chats.** Its Windows program has both own popups and Windows notifications; which is the default is not checked yet.
 - **An answer in the community** is an outgoing message with `admin_author_id`. Automatic greetings do not have it.
 - **Mail.ru IMAP**: no IDLE; commands sent before the previous answer are ignored, so one at a time; the Sent folder is found through `XLIST`.
 - **Versions are pinned** (`windows` 0.58, `schannel` 0.1.27). Newer ones need `dlltool` with an assembler, which the gnu toolchain without Visual Studio does not have. There is no resource compiler either: `build.rs` writes the object file with the resources itself.
 - **An activation context left on inside a window procedure kills the program** (0xC015000F, no panic in the log). The manifest in the exe makes such contexts unnecessary, do not bring them back.
 - **Mail.ru access type** must be «Полный доступ к Почте». Since 2026 some mailboxes get app passwords only with a paid Mail Space subscription.
-- **VK links and labels in the setup and the guide** (`?act=tokens`, `settings?act=notify`) come from memory and search, not from the logged-in pages. See `PLAN.md`.
+- **Labels and links of VK, Telegram and MAX in the setup** (`?act=tokens`, `settings?act=notify`, «Использовать уведомления Windows») come from docs and search, not from the logged-in pages. See `PLAN.md`.
 - **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. It fills about 4 MB of caches in steps at random moments and then stays under that ceiling, so growth in the first hour is not a leak. `leak.rs` has the measured limit.
 
 ## Rules

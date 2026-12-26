@@ -1,16 +1,17 @@
 //! The setup window: leads by the hand through the pages, checks every login at once and saves it.
 use crate::{
-    browser,
+    browser::{self, enable_in_windows, Browser, Site},
     canvas::Canvas,
-    community, guide,
+    community,
     inbox::{Pose, Source},
     layout::Rect,
     mail,
-    pages::{self, Act, Face, Field, Fonts, Item, Page, Touch, View},
-    settings::{self, Settings},
+    pages::{self, Act, Face, Field, Fonts, Item, Link, Page, Touch, View},
+    settings::{self, Settings, Watched},
     stage::Stage,
+    telegram,
     text::unix_now,
-    worker::Res,
+    toasts,
 };
 use std::{
     cell::RefCell,
@@ -23,7 +24,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::Threading::*,
+        System::{DataExchange::*, Memory::*, Threading::*},
         UI::{Controls::*, HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -38,6 +39,8 @@ const ENTER: usize = 1;
 const ESCAPE: usize = 2;
 const EN_SETFOCUS: usize = 0x100;
 const EN_KILLFOCUS: usize = 0x200;
+/// After this time without the test message the cat says what may be wrong.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Wizard {
     hwnd: HWND,
@@ -51,15 +54,17 @@ struct Wizard {
     items: Vec<Item>,
     /// Place in `items` and the window over it.
     controls: Vec<(usize, HWND)>,
-    typed: [String; 6],
-    notes: [Option<String>; 3],
+    typed: [String; Field::COUNT],
+    notes: [Option<String>; Source::COUNT],
     browsers: Vec<usize>,
     speech: String,
     mood: Pose,
     mood_until: Option<Instant>,
     busy: bool,
-    /// Since when the test message to a personal page is awaited.
-    testing: Option<Instant>,
+    /// The Telegram page shows the way through the bot.
+    by_bot: bool,
+    /// Where the test message is awaited, since when, and whether advice has been given.
+    testing: Option<(Source, Instant, bool)>,
     hover: Option<usize>,
     focus: Option<Field>,
     last_tick: Instant,
@@ -94,24 +99,31 @@ pub fn window() -> Option<HWND> {
     with(|w| w.hwnd)
 }
 
-/// A personal message has arrived: if the user was testing the setup, it works. Older messages may
+/// A notification has arrived: if the user was testing the setup, it works. Older messages may
 /// come again when the watching starts anew, they prove nothing.
-pub fn caught(at: Instant) {
-    let fresh = |start: Instant| at + Duration::from_secs(2) >= start;
-    if with(|w| w.testing.take_if(|start| fresh(*start)).is_some()) == Some(true) {
-        apply(|s| s.proven = true);
-        say("Поймал! Личка VK работает. Нажмите «Дальше».", Pose::Happy);
+pub fn caught(source: Source, at: Instant) {
+    let tested = with(|w| {
+        if let Some(watched) = w.s.watched(source) {
+            watched.proven = true;
+        }
+        w.testing.take_if(|(s, start, _)| *s == source && at + Duration::from_secs(2) >= *start).is_some()
+    });
+    if tested == Some(true) {
+        say("Поймал! Теперь я вижу эти сообщения. Нажмите «Дальше».", Pose::Happy);
         rebuild();
     }
 }
 
 /// The cat has learned whether a source can be seen.
 pub fn note(source: Source, note: Option<String>) {
-    let shown = with(|w| {
-        w.notes[source as usize] = note;
-        w.page == Page::Done
+    let state = with(|w| {
+        w.notes[source as usize] = note.clone();
+        (matches!(w.page, Page::Done | Page::Telegram), w.testing.is_some_and(|(s, ..)| s == source))
     });
-    if shown == Some(true) {
+    if let (Some((_, true)), Some(note)) = (state, note) {
+        say(&format!("{note}. Исправьте это, и я продолжу проверку."), Pose::Nervous);
+    }
+    if state.is_some_and(|(shown, _)| shown) {
         rebuild();
     }
 }
@@ -155,6 +167,7 @@ impl Wizard {
             typed: &self.typed,
             speech: &self.speech,
             busy: self.busy,
+            by_bot: self.by_bot,
         })
     }
 
@@ -206,7 +219,8 @@ impl Wizard {
         }
     }
 
-    fn tick(&mut self) {
+    /// Returns what to say when the test takes too long.
+    fn tick(&mut self) -> Option<&'static str> {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
@@ -234,6 +248,15 @@ impl Wizard {
             }
             self.hover = hover;
         }
+        let (source, _, told) = self.testing.as_mut().filter(|(_, start, told)| !*told && now.saturating_duration_since(*start) > PATIENCE)?;
+        *told = true;
+        Some(match source {
+            Source::Telegram => "Пока ничего. В Telegram точно включено «Использовать уведомления Windows»? Сообщение нужно из личного чата.",
+            Source::Max if self.s.max_browser.is_empty() => {
+                "Пока ничего. Возможно, MAX показывает свои окошки. Проверьте шаг 3 или выберите вверху браузер вместо программы."
+            }
+            _ => "Пока ничего. Проверьте, что браузеру разрешены уведомления и в Windows выключен режим «Не беспокоить».",
+        })
     }
 }
 
@@ -260,10 +283,7 @@ fn rebuild() {
             .enumerate()
             .filter_map(|(i, item)| match item {
                 Item::Button(r, label, ..) => Some((i, w.pixels(r), None, label.clone())),
-                Item::Edit(r, f, hint) => {
-                    let secret = matches!(f, Field::MailPassword | Field::Key);
-                    Some((i, w.pixels(&inside(r)), Some((secret, w.field(*f), *hint)), String::new()))
-                }
+                Item::Edit(r, f, hint) => Some((i, w.pixels(&inside(r)), Some((f.is_secret(), w.field(*f), *hint)), String::new())),
                 _ => None,
             })
             .collect();
@@ -306,9 +326,12 @@ fn fitting_scale(wanted: f32, w: i32, h: i32) -> f32 {
     wanted.min(fit(w, pages::WIDTH)).min(fit(h, pages::HEIGHT)).max(0.5)
 }
 
-/// Opens the window, or brings the open one to the front.
-pub fn open(owner: HWND, s: Settings, notes: [Option<String>; 3]) -> Result<HWND> {
+/// Opens the window, or brings the open one to the front. With `help`, on the help pages.
+pub fn open(owner: HWND, s: Settings, notes: [Option<String>; Source::COUNT], help: bool) -> Result<HWND> {
     if let Some(hwnd) = window() {
+        if help {
+            go(Page::HelpMoods);
+        }
         let _ = unsafe { SetForegroundWindow(hwnd) };
         return Ok(hwnd);
     }
@@ -337,17 +360,21 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; 3]) -> Result<HWND
         let none = (HWND::default(), HMENU::default(), HINSTANCE::default());
         let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class, title, style, x, y, w, h, none.0, none.1, none.2, None)?;
 
-        let empty = s.point.is_empty() && s.mail.is_none() && s.community.is_none();
-        let page = if empty { Page::Start } else { Page::Done };
-        let mut typed: [String; 6] = Default::default();
-        typed[Field::Point as usize] = s.point.clone();
-        typed[Field::Owner as usize] = s.owner_page.clone();
-        let chosen = browser::ALL.iter().position(|b| b.id == s.browser);
+        let page = match (help, s.is_empty()) {
+            (true, _) => Page::HelpMoods,
+            (_, true) => Page::Start,
+            _ => Page::Done,
+        };
         let mut browsers = browser::installed();
-        browsers.extend(chosen.filter(|c| !browsers.contains(c)));
+        for (i, b) in browser::ALL.iter().enumerate() {
+            if (b.id == s.browser || b.id == s.max_browser) && !browsers.contains(&i) {
+                browsers.push(i);
+            }
+        }
         let wizard = Wizard {
             hwnd,
             owner,
+            by_bot: s.bot.is_some(),
             s,
             page,
             fonts: Fonts::new(&canvas)?,
@@ -356,7 +383,7 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; 3]) -> Result<HWND
             stage: Stage::default(),
             items: Vec::new(),
             controls: Vec::new(),
-            typed,
+            typed: Default::default(),
             notes,
             browsers,
             speech: String::new(),
@@ -369,7 +396,7 @@ pub fn open(owner: HWND, s: Settings, notes: [Option<String>; 3]) -> Result<HWND
             last_tick: Instant::now(),
         };
         WIZARD.with(|w| *w.borrow_mut() = Some(wizard));
-        with(|w| w.speak(page.hint(&w.s), Pose::Awake));
+        with(|w| w.speak(page.hint(&w.s, w.by_bot), Pose::Awake));
         rebuild();
         SetTimer(hwnd, 1, 31, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -423,20 +450,13 @@ fn finish(outcome: Outcome) {
     rebuild();
 }
 
-/// The name of the shop is saved without a button of its own.
-fn save_point() {
-    with(Wizard::read_fields);
-    let point = with(|w| w.field(Field::Point)).unwrap_or_default();
-    apply(|s| s.point = point);
-}
-
 fn go(page: Page) {
-    save_point();
     with(|w| {
+        w.read_fields();
         w.page = page;
         w.testing = None;
         if !w.busy {
-            w.speak(page.hint(&w.s), Pose::Awake);
+            w.speak(page.hint(&w.s, w.by_bot), Pose::Awake);
         }
     });
     rebuild();
@@ -467,7 +487,7 @@ fn connect_community(token: String) -> Outcome {
     match community::check(&community::Online(&token)) {
         Ok((group, name)) => {
             let speech = format!("Подключил сообщество «{name}»! Нажмите «Дальше».");
-            let account = community::Account { token, group, name, owner: 0, since: unix_now() };
+            let account = community::Account { token, group, name, since: unix_now() };
             Outcome::good(speech, Some(Box::new(|s| s.community = Some(account))))
         }
         Err(e) if e.is_refusal() => {
@@ -477,24 +497,52 @@ fn connect_community(token: String) -> Outcome {
     }
 }
 
-fn connect_owner(token: String, page: String) -> Outcome {
-    let api = community::Online(&token);
-    let hello = "Мистер Курамыч подключён. Напишу сюда, если заказчику долго не отвечают.";
-    let greeted: Res<i64> = community::owner_id(&api, &page_name(&page)).and_then(|id| community::alert(&api, id, unix_now(), hello).map(|_| id));
-    match greeted {
-        Ok(id) => {
-            let change = move |s: &mut Settings| {
-                s.owner_page = page;
-                if let Some(c) = &mut s.community {
-                    c.owner = id;
-                }
-            };
-            Outcome::good("Отправил владельцу первое сообщение. Проверьте, что оно пришло, и нажмите «Дальше».", Some(Box::new(change)))
+fn connect_bot(token: String) -> Outcome {
+    match telegram::check(&telegram::Online(&token)) {
+        Ok(bot) => {
+            let speech = format!("Бот @{bot} подключён! Проверьте, что он добавлен в «Автоматизацию чатов», и попросите кого-нибудь написать вам.");
+            Outcome::good(speech, Some(Box::new(|s| s.bot = Some(telegram::Account { token, bot }))))
         }
-        Err(e) if e.is_refusal() => {
-            Outcome::bad("VK пока не разрешает. Пусть владелец сам напишет сообществу любое слово, потом нажмите кнопку ещё раз.")
-        }
-        Err(e) => Outcome::bad(format!("Не получилось: {}.", e.text)),
+        Err(e) if e.is_refusal() => Outcome::bad(format!("Не подошло: {}. Исправьте и нажмите ещё раз.", e.text)),
+        Err(e) => Outcome::bad(format!("{}. Если VPN работает только внутри Telegram, выберите «По уведомлениям».", capital(&e.text))),
+    }
+}
+
+fn capital(s: &str) -> String {
+    s.chars().take(1).flat_map(char::to_uppercase).chain(s.chars().skip(1)).collect()
+}
+
+fn address(link: Link, group: &str) -> String {
+    match link {
+        Link::VkSettings => "https://vk.com/settings?act=notify".into(),
+        Link::Vk => Site::Vk.chats().into(),
+        Link::MailPasswords => "https://account.mail.ru/user/2-step-auth/passwords/".into(),
+        Link::Keys => match page_name(group) {
+            n if n.is_empty() => "https://vk.com/groups?tab=admin".into(),
+            n => format!("https://vk.com/{n}?act=tokens"),
+        },
+        Link::TelegramProgram => "https://desktop.telegram.org".into(),
+        Link::BotFather => "https://t.me/BotFather".into(),
+        Link::MaxProgram => "https://download.max.ru".into(),
+        Link::Max => Site::Max.chats().into(),
+    }
+}
+
+/// Puts a text on the clipboard. After that the memory belongs to Windows.
+fn copy_text(owner: HWND, text: &str) -> Result<()> {
+    const UNICODE: u32 = 13;
+    let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        OpenClipboard(owner)?;
+        let done = EmptyClipboard().and_then(|_| GlobalAlloc(GMEM_MOVEABLE, size_of_val(&data[..]))).and_then(|memory| {
+            let to = GlobalLock(memory) as *mut u16;
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+                let _ = GlobalUnlock(memory);
+            }
+            SetClipboardData(UNICODE, HANDLE(memory.0)).map(|_| ())
+        });
+        done.and(CloseClipboard())
     }
 }
 
@@ -527,37 +575,72 @@ fn act(act: Act) {
     with(Wizard::read_fields);
     let Some((s, typed)) = with(|w| (w.s.clone(), w.typed.clone())) else { return };
     let typed = |f: Field| typed[f as usize].clone();
-    let b = browser::by_id(&s.browser);
+    let vk = browser::by_id(&s.browser);
+    let max = browser::ALL.iter().find(|b| b.id == s.max_browser);
+    let of = move |site: Site| -> &'static Browser {
+        if site == Site::Vk {
+            vk
+        } else {
+            max.unwrap_or(vk)
+        }
+    };
     match act {
         Act::Go(page) => go(page),
-        Act::Guide => guide::open(),
-        Act::Watch => {
-            apply(|s| s.personal = !s.personal);
+        Act::Open(link) => {
+            let page = address(link, &typed(Field::Group));
+            match link {
+                Link::BotFather if telegram::program().is_some() => unsafe {
+                    ShellExecuteW(HWND::default(), w!("open"), w!("tg://resolve?domain=BotFather"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                },
+                Link::Max => of(Site::Max).open(&page),
+                _ => vk.open(&page),
+            }
+            say("Открыл. Сделайте там, что написано в этом пункте, и вернитесь ко мне.", Pose::Awake);
+        }
+        Act::Copy(link) => match copy_text(window().unwrap_or_default(), &address(link, &typed(Field::Group))) {
+            Ok(()) => say("Ссылка скопирована. Вставьте её в адресную строку браузера: Ctrl и V одновременно, потом Enter.", Pose::Awake),
+            Err(_) => say("Не получилось скопировать. Попробуйте ещё раз.", Pose::Blind),
+        },
+        Act::Watch(source) | Act::Test(source) if with(|w| w.s.clash(source)) == Some(true) => {
+            say("VK и MAX в одном браузере я не различу. Выберите в шаге 1 другой браузер.", Pose::Blind);
+        }
+        Act::Watch(source) => {
+            apply(|s| {
+                if let Some(w) = s.watched(source) {
+                    w.on = !w.on;
+                }
+            });
             rebuild();
         }
         Act::Browser(i) => {
-            apply(|s| (s.browser, s.proven) = (browser::ALL[i].id.into(), s.proven && s.browser == browser::ALL[i].id));
+            apply(|s| (s.browser, s.personal.proven) = (browser::ALL[i].id.into(), s.personal.proven && s.browser == browser::ALL[i].id));
             rebuild();
         }
-        Act::OpenVkSettings => {
-            b.open("https://vk.com/settings?act=notify");
-            say("Открыл VK. Найдите там «Личные сообщения» и включите уведомления, потом вернитесь ко мне.", Pose::Awake);
+        Act::MaxPlace(place) => {
+            let id = place.map_or("", |i| browser::ALL[i].id);
+            apply(|s| (s.max_browser, s.max.proven) = (id.into(), s.max.proven && s.max_browser == id));
+            go(Page::Max);
         }
-        Act::SetUpBrowser => work("Настраиваю. Windows спросит разрешение, нажмите «Да».", move || {
-            b.enable_in_windows();
-            if elevated(&format!("--allow-vk {}", b.id)) {
-                Outcome::good("Готово! Теперь закройте все окна браузера и откройте VK снова.", None)
+        Act::ByBot(on) => {
+            with(|w| w.by_bot = on);
+            go(Page::Telegram);
+        }
+        Act::SetUpBrowser(site) => work("Настраиваю. Windows спросит разрешение, нажмите «Да».", move || {
+            let b = of(site);
+            enable_in_windows(&b.origin(site));
+            if elevated(&format!("--allow-{} {}", site.id(), b.id)) {
+                Outcome::good("Готово! Теперь закройте все окна браузера и откройте страницу снова.", None)
             } else {
                 Outcome::bad(
                     "Не получилось: Windows не дала прав. Нажмите ещё раз и ответьте «Да», или позовите того, кто знает пароль администратора.",
                 )
             }
         }),
-        Act::RestoreBrowser => {
-            if ask("Вернуть настройки уведомлений браузера как было? Личку VK я после этого могу не увидеть.")
+        Act::RestoreBrowser(site) => {
+            if ask("Вернуть настройки уведомлений браузера как было? Сообщения из него я после этого могу не увидеть.")
             {
                 work("Возвращаю как было. Windows спросит разрешение.", move || {
-                    if elevated(&format!("--restore {}", b.id)) {
+                    if elevated(&format!("--restore {}", of(site).id)) {
                         Outcome::good("Вернул настройки браузера как было.", None)
                     } else {
                         Outcome::bad("Не получилось: Windows не дала прав администратора.")
@@ -565,15 +648,29 @@ fn act(act: Act) {
                 });
             }
         }
-        Act::OpenVk => b.open("https://vk.com/im"),
-        Act::TestPersonal => {
-            b.enable_in_windows();
-            apply(|s| s.personal = true);
-            with(|w| w.testing = Some(Instant::now()));
-            say("Жду сообщение в личку… Напишите с другой страницы, не с этой. Обычно я замечаю за пару секунд.", Pose::Nervous);
+        Act::Test(source) => {
+            enable_in_windows(&match (source, max) {
+                (Source::Telegram, _) => toasts::TELEGRAM,
+                (Source::Max, None) => toasts::MAX,
+                (Source::Max, Some(b)) => b.origin(Site::Max),
+                _ => vk.origin(Site::Vk),
+            });
+            let mut was_on = false;
+            apply(|s| {
+                if let Some(w) = s.watched(source) {
+                    was_on = std::mem::replace(&mut w.on, true);
+                }
+            });
+            let note = with(|w| {
+                w.testing = Some((source, Instant::now(), false));
+                w.notes[source as usize].clone().filter(|_| was_on)
+            });
+            match note.flatten() {
+                Some(note) => say(&format!("{note}. Исправьте это, и я продолжу проверку."), Pose::Nervous),
+                None => say("Жду сообщение… Пусть напишет кто-то другой, не с этого аккаунта. Обычно я замечаю за пару секунд.", Pose::Nervous),
+            }
             rebuild();
         }
-        Act::OpenMail => b.open("https://account.mail.ru/user/2-step-auth/passwords/"),
         Act::Paste(field) => {
             let edit = with(|w| w.controls.iter().find(|(i, _)| matches!(&w.items[*i], Item::Edit(_, f, _) if *f == field)).map(|(_, h)| *h));
             if let Some(h) = edit.flatten() {
@@ -606,38 +703,27 @@ fn act(act: Act) {
                 go(Page::Mail);
             }
         }
-        Act::OpenKeys => match page_name(&typed(Field::Group)) {
-            n if n.is_empty() => b.open("https://vk.com/groups?tab=admin"),
-            n => b.open(&format!("https://vk.com/{n}?act=tokens")),
-        },
         Act::ConnectCommunity => match typed(Field::Key) {
             k if k.is_empty() => say("Не вижу ключа. Скопируйте его на странице VK и нажмите «Вставить».", Pose::Blind),
             k => work("Стучусь в сообщество…", move || connect_community(k)),
         },
         Act::DisconnectCommunity => {
-            if ask("Отключить сообщество? Владельцу я тоже перестану писать.") {
+            if ask("Отключить сообщество? Чтобы подключить его снова, понадобится ключ.") {
                 with(|w| w.typed[Field::Key as usize].clear());
-                apply(|s| (s.community, s.owner_page) = (None, String::new()));
+                apply(|s| s.community = None);
                 go(Page::Community);
             }
         }
-        Act::OpenChat => match s.community.as_ref().map_or(0, |c| c.group) {
-            0 => b.open("https://vk.com/groups?tab=admin"),
-            g => b.open(&format!("https://vk.com/write-{g}")),
+        Act::ConnectBot => match typed(Field::BotKey) {
+            k if k.is_empty() => say("Не вижу ключа. Скопируйте его в чате с BotFather и нажмите «Вставить».", Pose::Blind),
+            k => work("Стучусь в Telegram…", move || connect_bot(k)),
         },
-        Act::ConnectOwner => match (typed(Field::Owner), s.community) {
-            (page, _) if page_name(&page).is_empty() => say("Впишите страницу владельца, например vk.com/ivanov.", Pose::Blind),
-            (page, Some(c)) => work("Пишу владельцу…", move || connect_owner(c.token, page)),
-            _ => go(Page::Community),
-        },
-        Act::DisconnectOwner => {
-            apply(|s| {
-                s.owner_page.clear();
-                if let Some(c) = &mut s.community {
-                    c.owner = 0;
-                }
-            });
-            go(Page::Owner);
+        Act::DisconnectBot => {
+            if ask("Отключить бота? Чтобы подключить его снова, понадобится ключ.") {
+                with(|w| w.typed[Field::BotKey as usize].clear());
+                apply(|s| s.bot = None);
+                go(Page::Telegram);
+            }
         }
         Act::Autostart => {
             settings::set_autostart(!settings::autostart());
@@ -656,7 +742,6 @@ fn act(act: Act) {
 }
 
 fn close() {
-    save_point();
     if let Some(hwnd) = window() {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
@@ -694,7 +779,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_COMMAND => command(wp),
         WM_OUTCOME => finish(*unsafe { Box::from_raw(lp.0 as *mut Outcome) }),
         WM_TIMER => {
-            with(Wizard::tick);
+            if let Some(advice) = with(Wizard::tick).flatten() {
+                say(advice, Pose::Nervous);
+            }
         }
         WM_DRAWITEM => {
             with(|w| w.draw_button(unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) }));
@@ -732,48 +819,56 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     LRESULT(0)
 }
 
-/// Pictures of the pages for the guide and for checks: a name and what is on it.
-pub fn pictures(scale: f32) -> Result<Vec<(&'static str, Canvas)>> {
-    let account = community::Account { token: String::new(), group: 1, name: "Копицентр на Ленина".into(), owner: 0, since: 0 };
-    let new = Settings { point: "Ленина 5".into(), personal: false, ..Default::default() };
+/// Pictures of the pages for the README and for checks: a name and what is on it.
+pub fn pictures(scale: f32) -> Result<Vec<(String, Canvas)>> {
+    let on = Watched { on: true, proven: true };
+    let new = Settings { personal: Watched::default(), ..Default::default() };
     let full = Settings {
-        personal: true,
-        proven: true,
+        personal: on,
         mail: Some(mail::Account { address: "kopi@mail.ru".into(), password: String::new(), since: 0 }),
-        community: Some(community::Account { owner: 1, ..account.clone() }),
-        owner_page: "vk.com/ivanov".into(),
-        ..new.clone()
+        community: Some(community::Account { token: String::new(), group: 1, name: "Копицентр на Ленина".into(), since: 0 }),
+        telegram: on,
+        max: Watched { on: true, proven: false },
+        ..Default::default()
     };
-    let typed: [String; 6] =
-        ["Ленина 5", "kopi@mail.ru", "0123456789abcdef", "vk.com/kopicentr", "0123456789abcdef0123456789abcdef", "vk.com/ivanov"].map(Into::into);
-    let blank: [String; 6] = Default::default();
-    let owner = Settings { community: Some(account), ..new.clone() };
-    let personal = Settings { personal: true, ..new.clone() };
-    let quiet = [None, None, None];
-    let trouble = [Some("Chrome закрыт, личку VK не вижу".into()), None, None];
+    let bot = Settings { bot: Some(telegram::Account { token: String::new(), bot: "kopi_lenina_bot".into() }), ..full.clone() };
+    let browser = Settings { max_browser: "edge".into(), ..full.clone() };
+    let typed =
+        ["kopi@mail.ru", "0123456789abcdef", "vk.com/kopicentr", "0123456789abcdef0123456789abcdef", "123456:0123456789abcdef"].map(Into::into);
+    let blank: [String; Field::COUNT] = Default::default();
+    let quiet: [Option<String>; Source::COUNT] = Default::default();
+    let trouble = [Some("Chrome закрыт, сообщения VK не вижу".into()), None, None, None, Some("MAX закрыт, сообщения MAX не вижу".into())];
     let good = "Почта подключена, теперь слежу и за ней! Нажмите «Дальше».";
     let bad = "Mail.ru не пустил. Проверьте адрес. Пароль нужен тот, что создан для кота, с «Полным доступом к Почте», а не обычный.";
-    let shots = [
+    let mut shots = vec![
         ("start", Page::Start, &new, &quiet, &typed, None, Pose::Awake),
-        ("personal", Page::Personal, &personal, &quiet, &typed, None, Pose::Awake),
+        ("personal", Page::Personal, &new, &quiet, &typed, None, Pose::Awake),
         ("mail", Page::Mail, &new, &quiet, &typed, None, Pose::Awake),
         ("mail-empty", Page::Mail, &new, &quiet, &blank, Some(bad), Pose::Blind),
         ("mail-done", Page::Mail, &full, &quiet, &typed, Some(good), Pose::Happy),
         ("community", Page::Community, &new, &quiet, &typed, None, Pose::Awake),
-        ("owner", Page::Owner, &owner, &quiet, &typed, None, Pose::Awake),
+        ("telegram", Page::Telegram, &new, &quiet, &typed, None, Pose::Awake),
+        ("telegram-bot", Page::Telegram, &new, &quiet, &typed, None, Pose::Awake),
+        ("telegram-done", Page::Telegram, &bot, &quiet, &typed, None, Pose::Happy),
+        ("max", Page::Max, &full, &quiet, &typed, None, Pose::Awake),
+        ("max-browser", Page::Max, &browser, &quiet, &typed, None, Pose::Awake),
         ("done", Page::Done, &full, &quiet, &typed, None, Pose::Happy),
-        ("trouble", Page::Done, &full, &trouble, &typed, None, Pose::Awake),
+        ("trouble", Page::Done, &bot, &trouble, &typed, None, Pose::Awake),
     ];
+    let help: Vec<String> = (1..=Page::HELP.len()).map(|i| format!("help-{i}")).collect();
+    shots.extend(Page::HELP.iter().zip(&help).map(|(page, name)| (name.as_str(), *page, &full, &quiet, &typed, None, Pose::Awake)));
     let mut all = Vec::new();
     for (name, page, s, notes, typed, speech, pose) in shots {
         let canvas = Canvas::new(pages::WIDTH, pages::HEIGHT, scale)?;
         let fonts = Fonts::new(&canvas)?;
         let mut stage = Stage::default();
         (0..80).for_each(|_| stage.advance(0.031, &[], None, pose));
-        let view = View { s, notes, browsers: &[0, 1, 2], autostart: true, typed, speech: speech.unwrap_or(page.hint(s)), busy: false };
+        let by_bot = name == "telegram-bot" || s.bot.is_some();
+        let speech = speech.unwrap_or(page.hint(s, by_bot));
+        let view = View { s, notes, browsers: &[0, 1, 2], autostart: true, typed, speech, busy: false, by_bot };
         let items = pages::build(page, &view, &canvas, &fonts);
         canvas.draw(None, || pages::paint(&canvas, &fonts, &items, &view, &stage, None))?;
-        all.push((name, canvas));
+        all.push((name.to_owned(), canvas));
     }
     Ok(all)
 }
@@ -805,11 +900,10 @@ mod tests {
 
     #[test]
     fn walks_through_the_pages_and_keeps_what_is_typed() {
-        open(HWND::default(), Settings { personal: false, ..Default::default() }, Default::default()).unwrap();
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
         assert_eq!(with(|w| w.page), Some(Page::Start));
-        type_in(Field::Point, " Ленина 5 ");
         command(WPARAM(ENTER));
-        assert_eq!(with(|w| (w.page, w.s.point.clone())), Some((Page::Personal, "Ленина 5".into())), "Enter presses the main button");
+        assert_eq!(with(|w| w.page), Some(Page::Personal), "Enter presses the main button");
 
         act(Act::Go(Page::Mail));
         act(Act::ConnectMail);
@@ -819,6 +913,11 @@ mod tests {
         assert!(speech().contains("пароля"), "{}", speech());
         act(Act::Go(Page::Community));
         act(Act::ConnectCommunity);
+        assert!(speech().contains("ключа"), "{}", speech());
+        act(Act::Go(Page::Telegram));
+        assert!(with(|w| w.controls.iter().all(|(i, _)| !matches!(w.items[*i], Item::Edit(..)))).unwrap(), "the simple way first");
+        act(Act::ByBot(true));
+        act(Act::ConnectBot);
         assert!(speech().contains("ключа"), "{}", speech());
         act(Act::Go(Page::Mail));
         assert_eq!(with(|w| w.field(Field::Mail)).unwrap(), "kopi@mail.ru");
@@ -836,20 +935,68 @@ mod tests {
 
     #[test]
     fn only_a_fresh_message_passes_the_test() {
-        open(HWND::default(), Settings::default(), Default::default()).unwrap();
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
         let start = Instant::now() + Duration::from_secs(60);
-        with(|w| w.testing = Some(start));
-        caught(start - Duration::from_secs(30));
-        assert!(with(|w| w.testing.is_some()).unwrap(), "an old notification proves nothing");
-        caught(start + Duration::from_secs(1));
-        assert!(speech().contains("Поймал"));
+        with(|w| w.testing = Some((Source::Max, start, false)));
+        caught(Source::Max, start - Duration::from_secs(30));
+        caught(Source::Telegram, start + Duration::from_secs(1));
+        assert!(with(|w| w.testing.is_some()).unwrap(), "an old notification or another program proves nothing");
+        caught(Source::Max, start + Duration::from_secs(1));
+        assert!(speech().contains("Поймал") && with(|w| w.s.max.proven).unwrap());
+        close();
+    }
+
+    #[test]
+    fn a_silent_test_ends_with_advice() {
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
+        let long_ago = Instant::now().checked_sub(PATIENCE * 2).unwrap();
+        with(|w| w.testing = Some((Source::Telegram, long_ago, false)));
+        assert!(with(Wizard::tick).unwrap().unwrap().contains("уведомления Windows"));
+        assert_eq!(with(Wizard::tick), Some(None), "once is enough");
+        note(Source::Telegram, Some("Telegram закрыт".into()));
+        assert!(speech().contains("Telegram закрыт"));
+        close();
+    }
+
+    #[test]
+    fn vk_and_max_in_one_browser_are_refused() {
+        let max = Watched { on: true, proven: false };
+        let s = Settings { personal: Watched::default(), max, max_browser: "chrome".into(), ..Default::default() };
+        open(HWND::default(), s, Default::default(), false).unwrap();
+        act(Act::Watch(Source::Personal));
+        act(Act::Test(Source::Personal));
+        assert!(speech().contains("не различу") && with(|w| !w.s.personal.on).unwrap());
+        act(Act::Browser(2));
+        act(Act::Watch(Source::Personal));
+        assert!(with(|w| w.s.personal.on).unwrap());
+        close();
+    }
+
+    #[test]
+    fn help_opens_over_the_setup() {
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
+        open(HWND::default(), Settings::default(), Default::default(), true).unwrap();
+        assert_eq!(with(|w| w.page), Some(Page::HelpMoods));
+        close();
+    }
+
+    #[test]
+    #[ignore = "replaces what is on the clipboard"]
+    fn clipboard_gets_the_link() {
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
+        with(|w| w.typed[Field::Group as usize] = "https://vk.com/kopicentr".into());
+        act(Act::Copy(Link::Keys));
+        assert!(speech().contains("скопирована"), "{}", speech());
+        go(Page::Community);
+        act(Act::Paste(Field::Group));
+        assert_eq!(with(|w| w.field(Field::Group)).unwrap(), "https://vk.com/kopicentr?act=tokens");
         close();
     }
 
     /// Opens the window from inside a window procedure, as the cat's menu does.
     extern "system" fn opener(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if msg == WM_APP {
-            open(HWND::default(), Settings::default(), Default::default()).unwrap();
+            open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
         }
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
@@ -867,7 +1014,7 @@ mod tests {
             let none = (HWND::default(), HMENU::default(), HINSTANCE::default());
             let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WS_POPUP, 0, 0, 1, 1, none.0, none.1, none.2, None).unwrap();
             // The first time at the start of the program, then from the menu.
-            open(HWND::default(), Settings::default(), Default::default()).unwrap();
+            open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
             close();
             for _ in 0..3 {
                 PostMessageW(hwnd, WM_APP, WPARAM(0), LPARAM(0)).unwrap();
@@ -900,16 +1047,17 @@ mod tests {
         let shown = |s: &str| -> usize {
             let c = Canvas::new(pages::WIDTH, pages::HEIGHT, 1.0).unwrap();
             let fonts = Fonts::new(&c).unwrap();
-            let mut typed: [String; 6] = Default::default();
+            let mut typed: [String; Field::COUNT] = Default::default();
             typed[Field::MailPassword as usize] = s.into();
             let view = View {
                 s: &Settings::default(),
-                notes: &[None, None, None],
+                notes: &Default::default(),
                 browsers: &[0],
                 autostart: false,
                 typed: &typed,
                 speech: "",
                 busy: false,
+                by_bot: false,
             };
             let items = pages::build(Page::Mail, &view, &c, &fonts);
             c.draw(None, || pages::paint(&c, &fonts, &items, &view, &Stage::default(), None)).unwrap();

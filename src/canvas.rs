@@ -26,11 +26,25 @@ pub struct Canvas {
     pub dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u8,
+    /// Applied after every other transform: small copies of the cat.
+    base: Cell<Matrix3x2>,
     /// Opacity of everything drawn at the moment.
     pub alpha: Cell<f32>,
     pub scale: f32,
     /// Size in real pixels.
     pub size: (i32, i32),
+}
+
+/// Applies `a` first, then `b`.
+pub fn then(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
 }
 
 pub fn pt(x: f32, y: f32) -> D2D_POINT_2F {
@@ -81,7 +95,20 @@ impl Canvas {
             let bitmap = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)?;
             let dc = CreateCompatibleDC(HDC::default());
             SelectObject(dc, HGDIOBJ(bitmap.0));
-            Ok(Self { factory, target, write, round, ink, dc, bitmap, bits: bits as *mut u8, alpha: Cell::new(1.0), scale, size })
+            Ok(Self {
+                factory,
+                target,
+                write,
+                round,
+                ink,
+                dc,
+                bitmap,
+                bits: bits as *mut u8,
+                base: Cell::new(STILL),
+                alpha: Cell::new(1.0),
+                scale,
+                size,
+            })
         }
     }
 
@@ -128,7 +155,17 @@ impl Canvas {
     }
 
     pub fn transform(&self, m: Matrix3x2) {
-        unsafe { self.target.SetTransform(&m) };
+        unsafe { self.target.SetTransform(&then(m, self.base.get())) };
+    }
+
+    /// Draws something `k` times its size, with its corner at the given point.
+    pub fn sized(&self, k: f32, x: f32, y: f32, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.base.set(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
+        self.transform(STILL);
+        let done = f();
+        self.base.set(STILL);
+        self.transform(STILL);
+        done
     }
 
     fn brush(&self, c: Rgb) -> &ID2D1SolidColorBrush {

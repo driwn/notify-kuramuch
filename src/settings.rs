@@ -1,11 +1,19 @@
 //! Everything kept between runs lives in %APPDATA%\Kotik. Passwords and keys are encrypted.
-use crate::{community, mail, registry, secrets, text::unix_now};
+use crate::{community, inbox::Source, mail, registry, secrets, telegram, text::unix_now};
 use std::{fs, io::Write, path::PathBuf};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "Kotik";
 const LOG_LIMIT: u64 = 256 * 1024;
+
+/// A program or a site watched through its notifications.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Watched {
+    pub on: bool,
+    /// A message has come this way at least once.
+    pub proven: bool,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
@@ -14,17 +22,17 @@ pub struct Settings {
     pub sound: bool,
     /// Smooth motion; without it the cat changes once a second.
     pub smooth: bool,
-    /// Name of the copy center, used in alerts to the owner.
-    pub point: String,
-    /// Watch personal VK messages through this browser.
-    pub personal: bool,
+    /// Personal VK messages, through this browser.
+    pub personal: Watched,
     pub browser: String,
-    /// A personal message has come through this browser at least once.
-    pub proven: bool,
     pub mail: Option<mail::Account>,
     pub community: Option<community::Account>,
-    /// The owner's VK page as it was typed.
-    pub owner_page: String,
+    /// The Telegram program, used while there is no bot.
+    pub telegram: Watched,
+    pub bot: Option<telegram::Account>,
+    pub max: Watched,
+    /// The browser where MAX is open, empty for the MAX program.
+    pub max_browser: String,
 }
 
 impl Default for Settings {
@@ -33,14 +41,37 @@ impl Default for Settings {
             corner: None,
             sound: true,
             smooth: true,
-            point: String::new(),
-            personal: true,
+            personal: Watched { on: true, proven: false },
             browser: "chrome".into(),
-            proven: false,
             mail: None,
             community: None,
-            owner_page: String::new(),
+            telegram: Watched::default(),
+            bot: None,
+            max: Watched::default(),
+            max_browser: String::new(),
         }
+    }
+}
+
+impl Settings {
+    /// The switch of a source that is watched through notifications.
+    pub fn watched(&mut self, source: Source) -> Option<&mut Watched> {
+        match source {
+            Source::Personal => Some(&mut self.personal),
+            Source::Telegram => Some(&mut self.telegram),
+            Source::Max => Some(&mut self.max),
+            _ => None,
+        }
+    }
+
+    /// VK and MAX in one browser cannot be told apart: a notification does not name its site.
+    pub fn clash(&self, source: Source) -> bool {
+        self.browser == self.max_browser && (source == Source::Personal && self.max.on || source == Source::Max && self.personal.on)
+    }
+
+    /// Nothing is connected yet.
+    pub fn is_empty(&self) -> bool {
+        !self.personal.proven && !self.telegram.on && !self.max.on && self.mail.is_none() && self.community.is_none() && self.bot.is_none()
     }
 }
 
@@ -55,15 +86,14 @@ fn parse(text: &str) -> Settings {
     let number = |key: &str| get(key).and_then(|v| v.parse::<i64>().ok());
     let line = |key: &str| get(key).unwrap_or("").to_owned();
     let secret = |key: &str| get(key).and_then(secrets::unprotect).filter(|s| !s.is_empty());
+    let flag = |key: &str| get(key) == Some("1");
     let since = |key: &str| number(key).unwrap_or_else(unix_now);
     Settings {
         corner: get("corner").and_then(|v| v.split_once(',')).and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))),
         sound: get("sound") != Some("0"),
         smooth: get("smooth") != Some("0"),
-        point: line("point"),
-        personal: get("personal") != Some("0"),
+        personal: Watched { on: get("personal") != Some("0"), proven: flag("proven") },
         browser: get("browser").unwrap_or("chrome").to_owned(),
-        proven: get("proven") == Some("1"),
         mail: get("mail")
             .filter(|a| !a.is_empty())
             .and_then(|a| Some(mail::Account { address: a.to_owned(), password: secret("mail_password")?, since: since("mail_since") })),
@@ -71,24 +101,29 @@ fn parse(text: &str) -> Settings {
             token,
             group: number("vk_group").unwrap_or(0),
             name: line("vk_name"),
-            owner: number("vk_owner").unwrap_or(0),
             since: since("vk_since"),
         }),
-        owner_page: line("owner_page"),
+        telegram: Watched { on: flag("telegram"), proven: flag("telegram_proven") },
+        bot: secret("telegram_key").map(|token| telegram::Account { token, bot: line("telegram_bot") }),
+        max: Watched { on: flag("max"), proven: flag("max_proven") },
+        max_browser: line("max_browser"),
     }
 }
 
 fn print(s: &Settings) -> Option<String> {
     let line = |v: &str| v.replace(['\r', '\n'], " ");
     let mut out = format!(
-        "sound={}\nsmooth={}\npoint={}\npersonal={}\nbrowser={}\nproven={}\nowner_page={}\n",
+        "sound={}\nsmooth={}\npersonal={}\nproven={}\nbrowser={}\ntelegram={}\ntelegram_proven={}\nmax={}\nmax_proven={}\nmax_browser={}\n",
         s.sound as u8,
         s.smooth as u8,
-        line(&s.point),
-        s.personal as u8,
+        s.personal.on as u8,
+        s.personal.proven as u8,
         s.browser,
-        s.proven as u8,
-        line(&s.owner_page)
+        s.telegram.on as u8,
+        s.telegram.proven as u8,
+        s.max.on as u8,
+        s.max.proven as u8,
+        s.max_browser
     );
     if let Some((x, y)) = s.corner {
         out += &format!("corner={x},{y}\n");
@@ -97,14 +132,10 @@ fn print(s: &Settings) -> Option<String> {
         out += &format!("mail={}\nmail_password={}\nmail_since={}\n", line(&m.address), secrets::protect(&m.password)?, m.since);
     }
     if let Some(c) = &s.community {
-        out += &format!(
-            "vk_key={}\nvk_group={}\nvk_name={}\nvk_owner={}\nvk_since={}\n",
-            secrets::protect(&c.token)?,
-            c.group,
-            line(&c.name),
-            c.owner,
-            c.since
-        );
+        out += &format!("vk_key={}\nvk_group={}\nvk_name={}\nvk_since={}\n", secrets::protect(&c.token)?, c.group, line(&c.name), c.since);
+    }
+    if let Some(b) = &s.bot {
+        out += &format!("telegram_key={}\ntelegram_bot={}\n", secrets::protect(&b.token)?, line(&b.bot));
     }
     Some(out)
 }
@@ -122,16 +153,16 @@ fn write(name: &str, text: &str) {
     }
 }
 
-/// Puts a page next to the settings, to open it in the browser.
-pub fn write_page(name: &str, page: &[u8]) -> Option<PathBuf> {
-    let path = folder()?.join(name);
-    match fs::write(&path, page) {
-        Ok(()) => Some(path),
-        Err(e) => {
-            log(&format!("{name} not saved: {e}"));
-            None
-        }
+/// Texts with names of customers are kept encrypted.
+pub fn save_secret(name: &str, text: &str) {
+    match secrets::protect(text) {
+        Some(hidden) => write(name, &hidden),
+        None => log(&format!("{name} not saved: Windows refused to encrypt")),
     }
+}
+
+pub fn load_secret(name: &str) -> Option<String> {
+    secrets::unprotect(read(name)?.trim())
 }
 
 /// None on the very first run.
@@ -189,16 +220,17 @@ mod tests {
             corner: Some((-300, 1040)),
             sound: false,
             smooth: false,
-            point: "Ленина 5 = центр".into(),
-            personal: false,
+            personal: Watched { on: false, proven: true },
             browser: "yandex".into(),
-            proven: true,
             mail: Some(mail::Account { address: "shop@mail.ru".into(), password: "p=a\"s s".into(), since: 5 }),
-            community: Some(community::Account { token: "vk1.a.key".into(), group: 42, name: "Копицентр".into(), owner: 12, since: 6 }),
-            owner_page: "https://vk.com/owner".into(),
+            community: Some(community::Account { token: "vk1.a.key".into(), group: 42, name: "Ленина 5 = центр".into(), since: 6 }),
+            telegram: Watched { on: true, proven: true },
+            bot: Some(telegram::Account { token: "1:key".into(), bot: "kuramych_bot".into() }),
+            max: Watched { on: true, proven: false },
+            max_browser: "edge".into(),
         };
         let text = print(&full).unwrap();
-        assert!(!text.contains("vk1.a.key") && !text.contains("p=a"), "secrets are encrypted");
+        assert!(!text.contains("vk1.a.key") && !text.contains("p=a") && !text.contains("1:key"), "secrets are encrypted");
         for s in [full, Settings::default()] {
             assert_eq!(parse(&print(&s).unwrap()), s);
         }

@@ -1,4 +1,4 @@
-# Redraws the pictures of the guide and of the README from the program itself.
+# Redraws the pictures of the README from the program itself.
 # Run after any change in the looks: powershell -File docs/pictures.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -21,7 +21,8 @@ function Save-Part([string]$from, [string]$name, [int]$x, [int]$y, [int]$w, [int
 }
 
 Invoke-Render '--render-setup', $temp
-Get-ChildItem "$temp\*.bmp" | ForEach-Object { Save-Part $_.FullName $_.BaseName 0 0 0 0 }
+Save-Part "$temp\mail.bmp" 'mail' 0 0 0 0
+Save-Part "$temp\help-1.bmp" 'help' 0 0 0 0
 Invoke-Render '--render', "$temp\moods.bmp"
 Save-Part "$temp\moods.bmp" 'moods' 0 0 0 0
 Invoke-Render '--render-fury', "$temp\run.bmp"

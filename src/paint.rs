@@ -1,6 +1,6 @@
 //! What is drawn: the cards and Mister Kuramych himself.
 use crate::{
-    canvas::{Canvas, Font, Rgb, STILL},
+    canvas::{then, Canvas, Font, Rgb, STILL},
     inbox::{ago, Card, Source},
     layout::*,
     stage::{Look, Stage},
@@ -46,6 +46,8 @@ fn source_color(s: Source) -> Rgb {
         Source::Personal => 0x2787F5,
         Source::Community => 0x7A5CE0,
         Source::Mail => 0xF5A623,
+        Source::Telegram => 0x29B6D8,
+        Source::Max => 0xE0459B,
     }
 }
 
@@ -97,9 +99,10 @@ impl Painter {
         self.panel(r, 12.0, PAPER, EDGE, 1.0)?;
         self.fill(&Rect { x: r.x + 7.0, y: r.y + 12.0, w: 4.0, h: r.h - 24.0 }, 2.0, source_color(c.key.source))?;
         let title = if c.title.is_empty() { "Новое сообщение" } else { &c.title };
-        self.text(title, &self.title, Rect { x: r.x + 19.0, y: r.y + 6.0, w: r.w - 146.0, h: 20.0 }, INK)?;
         let when = format!("{} · {}", c.key.source.label(), ago(now.saturating_duration_since(c.at)));
-        self.text(&when, &self.right, Rect { x: r.x + r.w - 128.0, y: r.y + 8.0, w: 98.0, h: 17.0 }, GREY)?;
+        let w = self.measure(&when, &self.small, 200.0)?.0 + 3.0;
+        self.text(title, &self.title, Rect { x: r.x + 19.0, y: r.y + 6.0, w: r.w - 57.0 - w, h: 20.0 }, INK)?;
+        self.text(&when, &self.right, Rect { x: r.x + r.w - 30.0 - w, y: r.y + 8.0, w, h: 17.0 }, GREY)?;
         self.text(&c.body, &self.body, Rect { x: r.x + 19.0, y: r.y + 27.0, w: r.w - 32.0, h: 36.0 }, INK)?;
         let b = close_button(r);
         let (cx, cy, k) = (b.x + b.w / 2.0, b.y + b.h / 2.0, 4.0);
@@ -113,18 +116,6 @@ fn around(x: f32, y: f32, (sx, sy): (f32, f32), degrees: f32, (dx, dy): (f32, f3
     let (sin, cos) = degrees.to_radians().sin_cos();
     let (a, b, c, d) = (sx * cos, sx * sin, -sy * sin, sy * cos);
     Matrix3x2 { M11: a, M12: b, M21: c, M22: d, M31: x - a * x - c * y + dx, M32: y - b * x - d * y + dy }
-}
-
-/// Applies `a` first, then `b`.
-fn then(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
-    Matrix3x2 {
-        M11: a.M11 * b.M11 + a.M12 * b.M21,
-        M12: a.M11 * b.M12 + a.M12 * b.M22,
-        M21: a.M21 * b.M11 + a.M22 * b.M21,
-        M22: a.M21 * b.M12 + a.M22 * b.M22,
-        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
-        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
-    }
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -597,7 +588,7 @@ mod tests {
         let text = |s: &str| s.to_string();
         let key = Key { source: Source::Mail, id: 1 };
         let card = Card {
-            key, version: 0, title: text("Анна 😀"), body: text("Добрый день ❤️"), at: now, url: text(""), alerted: false
+            key, version: 0, title: text("Анна 😀"), body: text("Добрый день ❤️"), at: now, url: text(""), by_hand: false
         };
         let cards = if cards { vec![card] } else { Vec::new() };
         let (mut s, mut frame) = (Stage::default(), 0u32);
