@@ -1,5 +1,6 @@
 //! The setup window: leads by the hand through the pages, checks every login at once and saves it.
 use crate::{
+    browsers,
     canvas::Canvas,
     clipboard, community,
     inbox::{Pose, Source},
@@ -447,6 +448,45 @@ fn show(source: Source) -> bool {
     with(|w| w.owner.is_invalid()) == Some(true) || web::show(source, None)
 }
 
+/// A menu with the browsers of this PC. None when nothing has been chosen.
+fn choose_browser(source: Source, now: &str) -> Option<String> {
+    let all = browsers::all();
+    let usual = if matches!(source, Source::Personal | Source::Max) { "Моё окно" } else { "Браузер Windows по умолчанию" };
+    let known = all.iter().any(|b| b.id == now);
+    let hwnd = window()?;
+    let id = unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let mark = |on| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, mark(!known), 1, &HSTRING::from(usual));
+        for (i, b) in all.iter().enumerate() {
+            // A single & would underline the next letter.
+            let _ = AppendMenuW(menu, mark(b.id == now), i + 2, &HSTRING::from(b.name.replace('&', "&&")));
+        }
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        id
+    };
+    match id {
+        0 => None,
+        1 => Some(String::new()),
+        i => all.into_iter().nth(i - 2).map(|b| b.id),
+    }
+}
+
+/// Saves the choice and says what it means.
+fn set_browser(source: Source, id: String) {
+    apply(|s| s.browsers[source as usize].clone_from(&id));
+    rebuild();
+    let site = if source == Source::Mail { "в почту точки" } else { "в аккаунт точки" };
+    match browsers::find(&id) {
+        Some(b) => say(&format!("Запомнил: {}. Проверьте, что {site} там уже вошли.", b.name), Pose::Happy),
+        None if matches!(source, Source::Personal | Source::Max) => say("Запомнил: открываю в своём окне.", Pose::Happy),
+        None => say(&format!("Запомнил: открываю в обычном браузере. Проверьте, что {site} там уже вошли."), Pose::Happy),
+    }
+}
+
 fn ask(text: &str) -> bool {
     let hwnd = window().unwrap_or_default();
     unsafe { MessageBoxW(hwnd, &HSTRING::from(text), w!("Мистер Курамыч"), MB_YESNO | MB_ICONQUESTION) == IDYES }
@@ -574,6 +614,11 @@ fn act(act: Act) {
         }
         Act::Window(source) => {
             show(source);
+        }
+        Act::Browser(source) => {
+            if let Some(id) = choose_browser(source, &s.browsers[source as usize]) {
+                set_browser(source, id);
+            }
         }
         Act::SignOut(source) => {
             if ask("Отключить? Сообщения отсюда я больше не увижу. Вход в аккаунт останется, подключить снова можно одной кнопкой.")
@@ -984,6 +1029,19 @@ mod tests {
         ] {
             assert_eq!(page_name(link), name);
         }
+    }
+
+    #[test]
+    fn a_browser_is_remembered_for_its_source_only() {
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
+        let id = browsers::all().pop().map_or(String::new(), |b| b.id);
+        set_browser(Source::Mail, id.clone());
+        let saved = with(|w| w.s.browsers.clone()).unwrap();
+        assert_eq!(saved, std::array::from_fn(|i| if i == Source::Mail as usize { id.clone() } else { String::new() }));
+        assert!(speech().starts_with("Запомнил"), "{}", speech());
+        set_browser(Source::Mail, String::new());
+        assert_eq!(with(|w| w.s.browsers.clone()).unwrap(), <[String; Source::COUNT]>::default());
+        close();
     }
 
     #[test]

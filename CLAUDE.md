@@ -51,6 +51,7 @@ Claude's commands run in Windows session 0: no visible windows, no toasts, no sc
 | `settings.rs`, `secrets.rs`, `registry.rs` | `%APPDATA%\Kotik`, DPAPI, registry |
 | `http.rs`, `text.rs` | HTTPS POST; dates and mail headers |
 | `crash.rs` | writes down why the program crashed, starts it again (`--guard`) |
+| `browsers.rs` | the browsers of this PC, opens a card in the chosen one |
 | `report.rs`, `clipboard.rs` | the error report an employee copies and sends |
 | `render.rs`, `leak.rs` | pictures for developers; test helper |
 | `build.rs`, `assets/` | puts the icon, manifest and version into the exe |
@@ -69,6 +70,7 @@ To read a report: check out the commit in its first line ("+" means there were u
 - **Own window, seen on the owner's PC on 2026-12-27**: messages and answers of both sites arrive in a hidden window. `web.vk.me` has only chats and takes 228 MB hidden together with MAX; the ordinary VK opens the feed with videos after signing in, 700 to 900 MB. VK under a VPN stopped after its captcha.
 - **VK data**: long poll `api.vk.me/ruim<id>`, updates `[10004, number in the chat, flags (2 = own), _, chat, time, text, _, attachments, …]`, an empty answer about every 25 s; the list of chats comes in `execute` as `conversation` + `message` (an array) with `out`; names in any object with `first_name`. The address of a chat, `web.vk.me/convo/<id>`, is a guess from the other versions of VK.
 - **MAX data**: frames of `api.oneme.ru/websocket`, see `wire.rs`. Code 19 is the login (own id, chats), 128 a new message, 64 with kind 1 an answer sent from this page, 32 names, 1 a ping every 30 s, 288 waiting for the QR code. Dialogs have positive numbers, groups negative. Chat page: `web.max.ru/<id>`, from the code of the site.
+- **Cards in an ordinary browser** open `vk.com/im?sel=<id>` and `web.max.ru/<id>`; the employee must be signed in there with the same account. Answers are still seen, because the own window stays signed in.
 - **WebView2 opens no pages in session 0** (administrator, no desktop): there only the engine starts and the cat says that he cannot open the window. The pages can be checked only by the owner.
 - **Clocks**: "older than the connection" is measured by times of the server, never by the clock of the PC.
 - **Telegram bot**: Secretary Mode (formerly Business Mode) must be on in BotFather, then the owner adds the bot in «Автоматизация чатов», which hides in the profile: «Настройки» → «⋮» → «Изменить профиль» on a PC, «Аккаунт» on Android, «Изм.» on iPhone. The owner did not find it by the shorter path; it worked on 2026-12-27. Every update comes once and is kept by Telegram for a day, so waiting chats are saved (encrypted) in `telegram.txt`. The docs do not say outright that the owner's own messages reach the bot, hence `sees_answers`. After a quiet week update numbers may start lower, so the offset is dropped once everything is confirmed.

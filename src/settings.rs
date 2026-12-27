@@ -35,6 +35,9 @@ pub struct Settings {
     /// Personal Telegram.
     pub bot: Option<telegram::Account>,
     pub max: Watched,
+    /// The browser in which the cards of a source open. Empty: the cat's own window for personal VK
+    /// and MAX, the browser of Windows for the others.
+    pub browsers: [String; Source::COUNT],
 }
 
 impl Default for Settings {
@@ -48,6 +51,7 @@ impl Default for Settings {
             community: None,
             bot: None,
             max: Watched::default(),
+            browsers: Default::default(),
         }
     }
 }
@@ -67,6 +71,9 @@ impl Settings {
         !self.personal.on && !self.max.on && self.mail.is_none() && self.community.is_none() && self.bot.is_none()
     }
 }
+
+/// Names of the lines in the file, in the order of the sources.
+const BROWSERS: [&str; Source::COUNT] = ["personal_browser", "community_browser", "mail_browser", "telegram_browser", "max_opens_in"];
 
 fn folder() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("Kotik");
@@ -99,6 +106,7 @@ fn parse(text: &str) -> Settings {
         }),
         bot: secret("telegram_key").map(|token| telegram::Account { token, bot: line("telegram_bot") }),
         max: Watched { on: flag("max"), proven: flag("max_signed") },
+        browsers: BROWSERS.map(line),
     }
 }
 
@@ -110,6 +118,9 @@ fn print(s: &Settings) -> Option<String> {
     );
     if let Some((x, y)) = s.corner {
         out += &format!("corner={x},{y}\n");
+    }
+    for (key, id) in BROWSERS.iter().zip(&s.browsers).filter(|(_, id)| !id.is_empty()) {
+        out += &format!("{key}={}\n", line(id));
     }
     if let Some(m) = &s.mail {
         out += &format!("mail={}\nmail_password={}\nmail_since={}\n", line(&m.address), secrets::protect(&m.password)?, m.since);
@@ -228,6 +239,7 @@ mod tests {
             community: Some(community::Account { token: "vk1.a.key".into(), group: 42, name: "Ленина 5 = центр".into(), since: 6 }),
             bot: Some(telegram::Account { token: "1:key".into(), bot: "kuramych_bot".into() }),
             max: Watched { on: true, proven: false },
+            browsers: ["Google Chrome", "YandexBrowser.X1=", "", "", "Firefox-308046B0AF4A39CB"].map(String::from),
         };
         let text = print(&full).unwrap();
         assert!(!text.contains("vk1.a.key") && !text.contains("p=a") && !text.contains("1:key"), "secrets are encrypted");

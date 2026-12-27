@@ -2,6 +2,7 @@
 //! have never set up anything, the help pages answer their questions. No window handles here, only
 //! the picture.
 use crate::{
+    browsers,
     canvas::{Canvas, Font, Rgb},
     inbox::{Pose, Source},
     layout::{Rect, CAT_H, CAT_W},
@@ -153,6 +154,8 @@ pub enum Act {
     SignIn(Source),
     SignOut(Source),
     Window(Source),
+    /// Asks in which browser the cards of this source open.
+    Browser(Source),
     /// Notifications of Windows from browsers and messengers.
     Notices,
     /// Undoes what version 1.0 did to the browsers.
@@ -345,6 +348,14 @@ impl Flow<'_> {
     }
 }
 
+/// Where a click on a card leads, and the button that changes it.
+fn opens_in(s: &Settings, source: Source) -> (Option<String>, String) {
+    let browser = browsers::find(&s.browsers[source as usize]).map(|b| b.name);
+    let usual = if matches!(source, Source::Personal | Source::Max) { "моё окно" } else { "браузер Windows" };
+    let label = format!("Открывать карточки: {} ▾", browser.as_deref().unwrap_or(usual));
+    (browser, label)
+}
+
 fn connected(page: Page, s: &Settings) -> bool {
     match page {
         Page::Start => !s.is_empty(),
@@ -398,8 +409,12 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 None => f.status(Some(true), "Подключено", "Вижу сообщения"),
             }
             f.y += 8.0;
-            f.text("Попросите кого-нибудь написать вам: появится карточка. Нажмите на неё, откроется моё окно с этим чатом. Ответьте там или с телефона, и карточка уйдёт сама.", Style::Body, 12.0);
+            let (browser, label) = opens_in(s, source);
+            let place =
+                browser.map_or("моё окно с этим чатом".into(), |b| format!("этот чат в {b}. Там нужен вход в тот же аккаунт"));
+            f.text(&format!("Попросите кого-нибудь написать вам: появится карточка. Нажмите на неё, откроется {place}. Ответьте там или с телефона, и карточка уйдёт сама."), Style::Body, 12.0);
             f.text("Группы, каналы и рассылки я не показываю.", Style::Body, 18.0);
+            f.button(&label, Act::Browser(source), Face::Plain, 400.0);
             f.button("Открыть моё окно", Act::Window(source), Face::Plain, 210.0);
             f.button("Отключить", Act::SignOut(source), Face::Plain, 210.0);
         }
@@ -419,6 +434,7 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
                 Style::Body,
                 18.0,
             );
+            f.button(&opens_in(s, Source::Mail).1, Act::Browser(Source::Mail), Face::Plain, 400.0);
             f.button("Отключить почту", Act::DisconnectMail, Face::Plain, 180.0);
         }
         Page::Mail => {
@@ -443,6 +459,7 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             f.status(Some(true), "Подключено", if name.is_empty() { "Слежу за сообщениями сообщества" } else { name });
             f.y += 8.0;
             f.text("Сообщения заказчиков появятся карточками. Когда сотрудник ответит, карточка уйдёт сама. Автоматическое приветствие ответом не считается.", Style::Body, 18.0);
+            f.button(&opens_in(s, Source::Community).1, Act::Browser(Source::Community), Face::Plain, 400.0);
             f.button("Отключить сообщество", Act::DisconnectCommunity, Face::Plain, 210.0);
         }
         Page::Community => {
@@ -556,6 +573,10 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             f.answer("VK снова и снова просит проверку", "Выключите VPN, войдите, потом включите снова. Входить каждый раз не придётся.");
             f.answer("Нужно сменить аккаунт", "Нажмите «Открыть моё окно» и выйдите из VK там. Потом войдите в другой аккаунт.");
             f.answer("Окно не нужно?", "Закройте его крестиком: оно только спрячется, а я продолжу следить.");
+            f.answer(
+                "Хочу отвечать в обычном браузере",
+                "Шаг «Личка VK» → «Открывать карточки», выберите браузер. Там должен быть вход в тот же аккаунт.",
+            );
             f.answer("Сообщения сообщества", "Их я показываю отдельно, страница «Сообщество VK».");
         }
         Page::HelpMail => {
@@ -831,7 +852,12 @@ mod tests {
         let bot = Some(telegram::Account { token: String::new(), bot: "kuramych_bot".into() });
         let full = Settings { community, mail, bot, personal: on, max: on, ..Default::default() };
         let note = Some("VK ответил ошибкой".to_string());
+        // With a browser of this PC the texts are longer.
+        let chosen = browsers::all().pop().map_or(String::new(), |b| b.id);
+        let own = Settings { browsers: std::array::from_fn(|_| chosen.clone()), ..full.clone() };
         for (s, notes, limited) in [
+            (&own, Default::default(), false),
+            (&own, std::array::from_fn(|_| note.clone()), true),
             (&blank, Default::default(), false),
             (&half, [note.clone(), None, None, None, None], true),
             (&full, Default::default(), true),

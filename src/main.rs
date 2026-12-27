@@ -1,6 +1,7 @@
 //! Mister Kuramych: a cat that stays above all windows and shows messages nobody has answered yet.
 #![windows_subsystem = "windows"]
 
+mod browsers;
 mod canvas;
 mod chats;
 mod clipboard;
@@ -49,7 +50,7 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Diagnostics::Debug::MessageBeep, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
 use worker::{Dismiss, Event};
@@ -78,8 +79,8 @@ struct Press {
 
 /// What has to be done after a click, once the app is no longer borrowed.
 enum Click {
-    /// Open a page or a program.
-    Open(String),
+    /// Open a page or a program, in this browser if it is a page.
+    Open(String, Option<browsers::Browser>),
     /// Show the cat's own window, on this chat.
     Window(Source, Option<u64>),
     CopyReport,
@@ -392,10 +393,17 @@ impl App {
             }
             self.after_change(true);
         }
-        if open && own {
-            return Some(Click::Window(key.source, Some(key.id)));
+        if !open {
+            return None;
         }
-        (open && !url.is_empty()).then_some(Click::Open(url))
+        let browser = browsers::find(&self.settings.browsers[key.source as usize]);
+        if own {
+            return Some(match browser {
+                Some(b) => Click::Open(browsers::chat_page(key.source, key.id), Some(b)),
+                None => Click::Window(key.source, Some(key.id)),
+            });
+        }
+        (!url.is_empty()).then_some(Click::Open(url, browser))
     }
 
     /// The first page of the cat's own window that cannot be seen.
@@ -605,9 +613,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     Some(Click::Window(source, chat)) => {
                         web::show(source, chat);
                     }
-                    Some(Click::Open(url)) => {
-                        ShellExecuteW(hwnd, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                    }
+                    Some(Click::Open(url, browser)) => browsers::open(hwnd, &url, browser.as_ref()),
                     None => {}
                 }
             }

@@ -109,7 +109,9 @@ fn sources(s: &Settings, notes: Option<&[Option<String>; Source::COUNT]>) -> Str
             (Some(way), Some(None)) => format!("{way}, вижу"),
             (Some(way), Some(Some(note))) => format!("{way}, НЕ ВИЖУ: {}", clean(note)),
         };
-        format!("{}: {state}\n", source.label())
+        let chosen = way.and_then(|_| crate::browsers::find(&s.browsers[source as usize]));
+        let place = chosen.map_or(String::new(), |b| format!(", карточки открываю в {}", b.name));
+        format!("{}: {state}{place}\n", source.label())
     });
     ways.concat()
 }
