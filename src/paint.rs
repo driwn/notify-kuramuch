@@ -277,7 +277,7 @@ mod tests {
     #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
     fn leak_size() {
         let mut turn = 0;
-        crate::leak::check("change of size", 20, crate::leak::DRAWING_CACHE, || {
+        crate::leak::check("change of size", 100, crate::leak::SIZE_CACHE, || {
             turn += 1;
             let p = Painter::new(SIZES[turn % SIZES.len()] as f32 / 100.0).unwrap();
             let mut s = Stage::default();

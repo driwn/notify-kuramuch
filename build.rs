@@ -5,6 +5,8 @@ use std::{env, fs, path::PathBuf, process::Command};
 const LANGUAGE: u32 = 1033;
 const NAME: &str = "Мистер Курамыч";
 const ABOUT: &str = "Мистер Курамыч: сообщения заказчиков без ответа";
+const PUBLISHER: &str = "Эни студия";
+const COPYRIGHT: &str = "© 2026 Эни студия, enistudio.ru";
 
 /// (type, id, contents)
 type Resource = (u32, u32, Vec<u8>);
@@ -67,8 +69,10 @@ fn version() -> Vec<u8> {
     let number = env::var("CARGO_PKG_VERSION").unwrap();
     let string = |k: &str, v: &str| block(k, &text(v), v.encode_utf16().count() + 1, true, &[]);
     let strings = [
+        string("CompanyName", PUBLISHER),
         string("FileDescription", ABOUT),
         string("FileVersion", &number),
+        string("LegalCopyright", COPYRIGHT),
         string("OriginalFilename", "kuramych.exe"),
         string("ProductName", NAME),
         string("ProductVersion", &number),

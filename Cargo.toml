@@ -2,6 +2,11 @@
 name = "kotik"
 version = "1.4.0"
 edition = "2021"
+authors = ["Эни студия <https://enistudio.ru>"]
+description = "Мистер Курамыч: кот на экране, который показывает сообщения заказчиков без ответа"
+homepage = "https://enistudio.ru"
+repository = "https://github.com/driwn/notify-kuramuch"
+publish = false
 
 [[bin]]
 name = "kuramych"

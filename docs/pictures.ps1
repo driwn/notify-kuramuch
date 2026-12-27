@@ -28,6 +28,8 @@ Save-Part "$temp\moods.bmp" 'moods' 0 0 0 0
 Invoke-Render '--render-fury', "$temp\run.bmp"
 $row = [int]((New-Object System.Drawing.Bitmap "$temp\run.bmp").Height / 6)
 Save-Part "$temp\run.bmp" 'run' 0 $row 1224 (2 * $row)
+Invoke-Render '--render-motion', "$temp\motion.bmp"
+Save-Part "$temp\motion.bmp" 'held' 132 756 1188 120
 [GC]::Collect(); [GC]::WaitForPendingFinalizers()
 Remove-Item -Recurse -Force $temp
 Get-ChildItem $out | Select-Object Name, Length
