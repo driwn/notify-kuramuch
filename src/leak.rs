@@ -6,6 +6,10 @@ const ROUNDS: usize = 30;
 /// Direct2D keeps up to about 4 MB for itself. It takes them in steps at random moments and then
 /// stays under that ceiling: measured on 150 thousand frames.
 pub const DRAWING_CACHE: i64 = 4500;
+/// Opening windows again and again moves the memory between two flat levels, about 10 and 19 MB. In
+/// 600 openings it never passed 21 MB (2026-12-27, the same in 1.1.0). With 150 openings this limit
+/// notices 100 KB lost per opening.
+pub const WINDOW_CACHE: i64 = 14500;
 pub const NO_CACHE: i64 = 200;
 
 /// Fails when memory grows by more KB than the cache may take. One forgotten object per call is much
