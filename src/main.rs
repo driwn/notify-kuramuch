@@ -235,20 +235,7 @@ impl App {
         if let Some((answer, _)) = self.answer {
             return Some(answer.into());
         }
-        let mut lines: Vec<String> =
-            self.notes.iter().flatten().map(|n| n.chars().take(1).flat_map(char::to_uppercase).chain(n.chars().skip(1)).collect()).collect();
-        if self.crashed {
-            lines.truncate(1);
-            if lines.is_empty() {
-                lines.push(report::CRASHED.into());
-            }
-            lines.push(report::CLICK.into());
-        } else if lines.len() > 2 {
-            let others = lines.len() - 1;
-            lines.truncate(1);
-            lines.push(format!("И ещё не вижу: {others}. Подробности в настройках"));
-        }
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        yellow_card(self.notes.iter().flatten(), self.crashed)
     }
 
     fn ring(&mut self) {
@@ -439,6 +426,25 @@ fn update_pages() {
         list.into_iter().map(|(source, on)| (source, on.then(|| a.emitter(source)))).collect::<Vec<_>>()
     });
     list.into_iter().flatten().for_each(|(source, emit)| web::set(source, emit));
+}
+
+/// Two lines at most: what cannot be seen, and where to click.
+fn yellow_card<'a>(notes: impl Iterator<Item = &'a String>, crashed: bool) -> Option<String> {
+    let mut lines: Vec<String> = notes.map(|n| n.chars().take(1).flat_map(char::to_uppercase).chain(n.chars().skip(1)).collect()).collect();
+    if crashed {
+        lines.truncate(1);
+        match lines.first_mut() {
+            // A click copies the report now.
+            Some(line) => *line = pages::plain(line).to_owned(),
+            None => lines.push(report::CRASHED.into()),
+        }
+        lines.push(report::CLICK.into());
+    } else if lines.len() > 2 {
+        let others = lines.len() - 1;
+        lines.truncate(1);
+        lines.push(format!("И ещё не вижу: {others}. Подробности в настройках"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn cursor() -> (i32, i32) {

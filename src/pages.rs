@@ -218,7 +218,7 @@ pub enum Item {
 }
 
 /// On the yellow card a note says where to click, here there are buttons for that.
-fn plain(note: &str) -> &str {
+pub fn plain(note: &str) -> &str {
     note.split(". Нажмите сюда").next().unwrap_or(note)
 }
 

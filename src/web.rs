@@ -130,7 +130,7 @@ fn label(site: usize) -> &'static str {
 
 /// How a page is doing.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Health {
+pub enum Health {
     Fine,
     /// Just opened, nothing is known yet.
     Opening,
@@ -139,6 +139,10 @@ enum Health {
     /// The page could not be loaded.
     Offline,
     SignedOut,
+    /// Windows has no engine.
+    NoEngine,
+    /// The engine gives no window.
+    Stuck,
 }
 
 /// `opened` is how long ago the page was opened, `alive` how long ago it last gave a sign of life.
@@ -154,15 +158,16 @@ fn health(signed: bool, broken: bool, opened: Duration, alive: Option<Duration>)
     }
 }
 
-/// What to tell the employee. None changes nothing.
-fn words(h: Health, site: usize) -> Option<Option<String>> {
-    let name = label(site);
+/// What to tell the employee, in one line of the yellow card. None changes nothing.
+pub fn words(h: Health, name: &str) -> Option<Option<String>> {
     match h {
         Health::Fine => Some(None),
         Health::Opening => None,
-        Health::Lost => Some(Some(format!("сообщения {name} не приходят, пробую ещё раз"))),
+        Health::Lost => Some(Some(format!("сообщения {name} не приходят, пробую снова"))),
         Health::Offline => Some(Some(format!("нет связи с {name}, проверьте интернет"))),
         Health::SignedOut => Some(Some(format!("нужно войти в {name}. Нажмите сюда"))),
+        Health::NoEngine => Some(Some("нужна программа Microsoft. Нажмите сюда".into())),
+        Health::Stuck => Some(Some(format!("не могу открыть окно {name}, пробую снова"))),
     }
 }
 
@@ -342,11 +347,11 @@ fn watch() {
         });
         let Some(Some((h, opened, view, before, missing, stuck))) = state else { continue };
         let note = if missing {
-            Some(Some(format!("для {} нужна программа Microsoft. Нажмите сюда, скачаю", label(site))))
+            words(Health::NoEngine, label(site))
         } else if view.is_none() {
-            (stuck || opened > STUCK).then(|| Some(format!("не могу открыть окно {}, пробую ещё раз", label(site))))
+            words(if stuck || opened > STUCK { Health::Stuck } else { Health::Opening }, label(site))
         } else {
-            words(h, site)
+            words(h, label(site))
         };
         if let Some(note) = note.filter(|n| *n != before) {
             tell(site, note);
@@ -865,9 +870,9 @@ mod tests {
         assert_eq!(health(true, false, s(5000), Some(s(130))), Health::Lost);
         assert_eq!(health(true, true, s(5000), Some(s(1))), Health::Fine, "messages come, whatever happened to a page");
         assert_eq!(health(false, false, s(5000), Some(s(40))), Health::Opening, "MAX is connecting again");
-        assert!(words(Health::Opening, 0).is_none(), "an opening page changes nothing on the cat");
+        assert!(words(Health::Opening, "VK").is_none(), "an opening page changes nothing on the cat");
         for h in [Health::Lost, Health::Offline, Health::SignedOut] {
-            assert!(words(h, 1).unwrap().unwrap().contains("MAX"));
+            assert!(words(h, "MAX").unwrap().unwrap().contains("MAX"));
         }
     }
 

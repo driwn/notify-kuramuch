@@ -225,15 +225,22 @@ mod tests {
     }
 
     #[test]
-    fn notes_about_a_crash_fit() {
-        use crate::report::{CLICK, COPIED, CRASHED};
+    fn notes_fit_the_yellow_card() {
+        use crate::{report::COPIED, web::Health::*, yellow_card};
         let p = Painter::new(1.0).unwrap();
         let place = layout(0, true).note.unwrap();
-        for note in [format!("{CRASHED}\n{CLICK}"), format!("Для MAX нужна программа Microsoft. Нажмите сюда, скачаю\n{CLICK}"), COPIED.into()]
-        {
+        let mut all = vec![COPIED.to_owned(), yellow_card([].iter(), true).unwrap()];
+        for h in [Lost, Offline, SignedOut, NoEngine, Stuck] {
+            let notes = ["VK", "MAX", "VK"].map(|name| crate::web::words(h, name).flatten().unwrap());
+            all.extend((1..=3).map(|n| yellow_card(notes[..n].iter(), false).unwrap()));
+            all.push(yellow_card(notes.iter(), true).unwrap());
+        }
+        for note in all {
             let (w, h) = p.measure(&note, &p.small, place.w - 28.0).unwrap();
             assert!(w <= place.w - 28.0 && h <= place.h, "{note}: {w} x {h}");
         }
+        let both = yellow_card(["нужно войти в VK. Нажмите сюда".to_owned()].iter(), true).unwrap();
+        assert_eq!(both.matches("ажмите сюда").count(), 1, "one place to click: {both}");
     }
 
     /// Paints frames as the program does: mostly the cat alone, everything now and then.
