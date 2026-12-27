@@ -79,6 +79,72 @@ const fire = keep(raging, (x, y, c) => hot(c)), cat = keep(raging, (x, y, c) => 
 let bed = fire; for (let i = 0; i < 6; i++) { const from = bed; bed = from.slice(); for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const j = (y * W + x) * 4; if (from[j + 3] || !cat[j + 3]) continue; for (const d of [4, -4, W * 4, -W * 4]) if (from[j + d + 3]) { bed.set(from.subarray(j + d, j + d + 4), j); break; } } }
 const wave = (t) => warp(bed, (x, y) => [x + 3 * Math.sin(y / 9 + t) * (1 - y / 300), y + 3 * Math.sin(x / 11 - t * 2) + 1]);
 
+// Held by the scruff. There is no such picture, so he is put together: the head of the angry one with
+// the eyes of the calm one, a stretched belly, and limbs drawn in squares of the same size and colours.
+const RIM = [84, 54, 32], CELL = 8, HW = 1086, HH = 1448;
+const hung = (kick) => {
+  const angry = load('Сердитый'), calm = load('конвертом'), d = new Uint8ClampedArray(HW * HH * 4);
+  const put = (x, y, c) => { if (x >= 0 && y >= 0 && x < HW && y < HH) d.set([c[0], c[1], c[2], 255], (y * HW + x) * 4); };
+  const from = (src, x, y) => { const i = (Math.round(y) * HW + Math.round(x)) * 4; return src.d.subarray(i, i + 4); };
+  const mix = (a, b, t) => [0, 1, 2].map((k) => a[k] + (b[k] - a[k]) * t);
+  /** A part with a rim around it: `inside` says how deep a point is, in pixels, and `color` paints it. */
+  const part = (inside, color, x0, y0, x1, y1) => {
+    for (let y = y0 - y0 % CELL; y < y1; y += CELL) for (let x = x0 - x0 % CELL; x < x1; x += CELL) {
+      const [a, b] = [x + CELL / 2, y + CELL / 2], deep = inside(a, b); if (deep <= 0) continue;
+      const c = [[12, 0], [-12, 0], [0, 12], [0, -12]].some(([u, v]) => inside(a + u, b + v) <= 0) ? RIM : color(x + CELL / 2, y + CELL / 2, deep);
+      for (let v = 0; v < CELL; v++) for (let u = 0; u < CELL; u++) put(x + u, y + v, c);
+    }
+  };
+  /** A limb along points [x, y, radius]; `color` gets how far along it is, from 0 to 1. */
+  const limb = (points, color) => {
+    const near = (x, y) => { let best = [-1e9, 0, 0]; for (let i = 0; i + 1 < points.length; i++) { const [a, b] = [points[i], points[i + 1]], [dx, dy] = [b[0] - a[0], b[1] - a[1]], t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy))), px = x - a[0] - dx * t, py = y - a[1] - dy * t, deep = a[2] + (b[2] - a[2]) * t - Math.hypot(px, py); if (deep > best[0]) best = [deep, (i + t) / (points.length - 1), (px * dy - py * dx) > 0 ? 1 : -1]; } return best; };
+    const xs = points.map((p) => p[0]), ys = points.map((p) => p[1]), r = Math.max(...points.map((p) => p[2])) + CELL;
+    part((x, y) => near(x, y)[0], (x, y, deep) => color(near(x, y)[1], deep, near(x, y)[2], x, y), Math.floor(Math.min(...xs) - r), Math.floor(Math.min(...ys) - r), Math.max(...xs) + r, Math.max(...ys) + r);
+  };
+  const ORANGE = [246, 186, 128], STRIPE = [224, 152, 88], WHITE = [250, 230, 220], SHADE = [230, 207, 197];
+  const fur = (at, side, deep) => Math.sin(at * 34) > 0.35 ? STRIPE : deep < 22 && side > 0 ? mix(ORANGE, STRIPE, 0.4) : ORANGE;
+  const paw = (split) => (at, deep, side) => at < split ? (Math.sin(at * 30) > 0.5 ? STRIPE : ORANGE) : deep < 24 && side > 0 ? SHADE : WHITE;
+  const toes = (x, y) => { for (const dx of [-14, 12]) for (let v = 0; v < 26; v++) for (let u = 0; u < 5; u++) put(Math.round(x + dx + u), Math.round(y + v), [176, 138, 118]); };
+
+  // The tail hangs behind him and curls.
+  limb([[600, 1010, 40], [680, 1050, 42], [730, 1110, 42], [750 + kick * 4, 1180, 40], [746 + kick * 12, 1240, 35], [716 + kick * 18, 1276, 28]], (at, deep, side) => fur(at, side, deep));
+  // The belly: the rows of the sitting one, stretched and made narrower.
+  const half = (y) => { const t = (y - 560) / 590; return t < 0 || t > 1 ? 0 : (120 + 56 * t) * Math.sqrt(Math.min(1, (1 - t) * 4)); };
+  const hips = (y) => { let a = 522, b = 522; while (a > 0 && from(angry, a, y)[3] > 200 && !(from(angry, a, y)[0] < 120)) a--; while (b < HW && from(angry, b, y)[3] > 200 && !(from(angry, b, y)[0] < 120)) b++; return [a + 6, b - 6]; };
+  part((x, y) => half(y) - Math.abs(x - 522), (x, y) => { const v = 900 + (y - 560) / 590 * 300, [a, b] = hips(Math.round(v)), u = (x - 522) / half(y); return from(angry, (a + b) / 2 + u * (b - a) / 2, v); }, 300, 560, 760, 1160);
+  // Hind legs.
+  for (const s of [-1, 1]) {
+    const x = 522 + s * 104, k = kick * 10, up = s * kick * 8;
+    limb([[x, 1040, 84], [x + s * 2, 1130, 66], [x + s * 2 + k, 1210 + up, 46], [x + s * 8 + k, 1258 + up, 49]], paw(0.36));
+    toes(x + s * 8 + k, 1270 + up);
+  }
+  // Front paws hang in front of him.
+  for (const s of [-1, 1]) {
+    const x = 522 + s * 118, k = s * kick * 8;
+    limb([[x + s * 4, 672, 56], [x + s * 10, 770, 50], [x - s * 6 - k, 850, 42], [x - s * 14 - k, 904, 45]], paw(0.42));
+    toes(x - s * 14 - k, 914);
+  }
+  // The scruff somebody holds him by.
+  limb([[522, 310, 140], [522, 250, 84], [522, 200, 42], [522, 164, 28]], (at, deep, side, x) => Math.abs(Math.sin((x - 522) / 15)) > 0.8 ? STRIPE : ORANGE);
+  for (let y = 180; y < 655; y++) for (let x = 180; x < 870; x++) {
+    const jaw = y < 600 || Math.abs(x - 522) < 178 - (y - 600) * 1.7;
+    const c = from(angry, x, y); if (c[3] < 200 || !jaw || (y < 262 && Math.abs(x - 522) < 84)) continue;
+    const eyes = x > 338 && x < 704 && y > 404 && y < 506; put(x, y, eyes ? from(calm, x, y - 14) : c);
+  }
+  return { w: HW, h: HH, d };
+};
+/** Swings around the hand: the lower, the further. */
+const swing = (src, lean, k = 0.195) => {
+  const o = { w: src.w, h: src.h, d: new Uint8ClampedArray(src.d.length) };
+  for (let y = 0; y < src.h; y++) for (let x = 0; x < src.w; x++) {
+    const [dx, dy] = [x - 522, y - 140], a = lean * (0.55 + 0.45 * Math.min(1, Math.max(0, dy) / 1100)), u = Math.round(522 + dx * Math.cos(a) - dy * Math.sin(a)), v = Math.round(140 + dx * Math.sin(a) + dy * Math.cos(a));
+    if (u >= 0 && v >= 0 && u < src.w && v < src.h) o.d.set(src.d.subarray((v * src.w + u) * 4, (v * src.w + u) * 4 + 4), (y * src.w + x) * 4);
+  }
+  return shrink(o, k, 522, 140 + (H - 4) / k);
+};
+// In the order that `Stage::frame` counts on: seven leans from left to right, two positions of the paws in each.
+const LEANS = [-3, -2, -1, 0, 1, 2, 3], hanging = [hung(-1), hung(1)];
+
 const poses = {
   sleep: loop(20, (i, t) => {
     const f = 1 + 0.022 * (1 - Math.cos(t)) / 2, x0 = Math.round((700 - 747) * KS + W / 2), y0 = Math.round((700 - 845) * KS + H);
@@ -92,6 +158,7 @@ const poses = {
   fury: loop(8, (i, t) => over(wave(t), move(cat, i % 2 ? 1 : -1, 0))),
   blind: loop(20, (i, t) => sign(twitch(breathe(wag(lost, 0.06 * Math.sin(t)), i % 10 > 4 ? 2 : 0), i === 12 ? 3 : 0), '?', 210, i % 10 > 4 ? 38 : 42, 6, 0xB87238)),
   happy: loop(10, (i, t) => over(move(wag(i === 6 ? shut(happy, EYES) : happy, 0.14 * Math.sin(t * 2)), 0, [0, -2, -4, -4, -2][i % 5]), move(hearts, 0, Math.round(5 * Math.sin(t)) - 6))),
+  held: LEANS.flatMap((l) => hanging.map((p) => swing(p, l * 0.08))),
 };
 
 /** Median cut over the colours of the whole pose; 0 is empty. */
@@ -117,7 +184,7 @@ function pack(b) {
   size(i - plain); for (; plain < i; plain++) out.push(b[plain]); size(0); out.push(0, 0);
   return Buffer.from(out);
 }
-let box = W * H; const parts = [], sheet = { w: (W + 4) * 10, h: (H + 4) * 7, d: Buffer.alloc((W + 4) * 10 * (H + 4) * 7 * 4) }; for (let i = 0; i < sheet.d.length; i += 4) sheet.d.set([110, 130, 150, 255], i);
+let box = W * H; const parts = [], sheet = { w: (W + 4) * 10, h: (H + 4) * 8, d: Buffer.alloc((W + 4) * 10 * (H + 4) * 8 * 4) }; for (let i = 0; i < sheet.d.length; i += 4) sheet.d.set([110, 130, 150, 255], i);
 Object.entries(poses).forEach(([name, frames], row) => {
   const pal = palette(frames), memo = new Map(), near = (r, g, b) => { const k = r << 16 | g << 8 | b; let v = memo.get(k); if (v === undefined) { let d = 1e9; pal.forEach((p, i) => { const e = (p[0] - r) ** 2 + (p[1] - g) ** 2 + (p[2] - b) ** 2; if (e < d) [d, v] = [e, i + 1]; }); memo.set(k, v); } return v; };
   const all = Buffer.concat(frames.map((f) => { const o = Buffer.alloc(W * H); for (let i = 0; i < W * H; i++) if (f[i * 4 + 3]) o[i] = near(f[i * 4], f[i * 4 + 1], f[i * 4 + 2]); return o; })), packed = pack(all), head = Buffer.alloc(6);

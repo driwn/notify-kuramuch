@@ -208,9 +208,9 @@ mod tests {
     #[ignore = "a measurement, run with: cargo test --release speed -- --ignored --nocapture"]
     fn speed() {
         const FRAMES: u32 = 600;
-        for scale in [1.0, 1.5] {
+        for scale in [1.0, 1.5, 2.0] {
             let p = Painter::new(scale).unwrap();
-            for pose in [Pose::Sleep, Pose::Awake, Pose::Angry, Pose::Fury] {
+            for pose in [Pose::Sleep, Pose::Awake, Pose::Angry, Pose::Fury, Pose::Held] {
                 let mut s = Stage::default();
                 s.advance(0.2, &[], None, pose);
                 let start = Instant::now();
@@ -271,6 +271,19 @@ mod tests {
     #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
     fn leak_asleep() {
         leak("asleep", false, Pose::Sleep, None, 80, 4000);
+    }
+
+    #[test]
+    #[ignore = "slow, run with: cargo test --release leak -- --ignored --nocapture --test-threads=1"]
+    fn leak_size() {
+        let mut turn = 0;
+        crate::leak::check("change of size", 20, crate::leak::DRAWING_CACHE, || {
+            turn += 1;
+            let p = Painter::new(SIZES[turn % SIZES.len()] as f32 / 100.0).unwrap();
+            let mut s = Stage::default();
+            s.advance(0.2, &[], Some("Нет связи с VK"), Pose::Awake);
+            p.paint(&s, Instant::now(), false).unwrap();
+        });
     }
 
     #[test]

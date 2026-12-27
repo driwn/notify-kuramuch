@@ -169,6 +169,8 @@ pub enum Act {
     Autostart,
     Sound,
     Smooth,
+    /// Makes the cat and the cards one step larger or smaller.
+    Size(bool),
     CopyReport,
     Close,
 }
@@ -234,6 +236,8 @@ pub struct View<'a> {
     pub notices: bool,
     /// A browser still has the limits set by version 1.0.
     pub limited: bool,
+    /// The largest size that fits the screen.
+    pub largest: u32,
     pub typed: &'a [String; Field::COUNT],
     pub speech: &'a str,
     pub busy: bool,
@@ -340,6 +344,17 @@ impl Flow<'_> {
     fn status(&mut self, ok: Option<bool>, title: &str, text: &str) {
         self.items.push(Item::Status(Rect { x: LEFT, y: self.y, w: RIGHT - LEFT, h: 40.0 }, ok, title.into(), text.into()));
         self.y += 46.0;
+    }
+
+    fn size(&mut self, percent: u32) {
+        const W: f32 = 92.0;
+        let row = Rect { x: LEFT + 2.0, y: self.y, w: RIGHT - LEFT - 2.0 * W - 20.0, h: 28.0 };
+        self.items.push(Item::Text(Rect { y: row.y + 4.0, h: 20.0, ..row }, format!("Размер кота и карточек: {percent}%"), Style::Body));
+        for (i, (label, larger)) in [("Меньше", false), ("Больше", true)].into_iter().enumerate() {
+            let r = Rect { x: RIGHT - (2 - i) as f32 * W - (1 - i) as f32 * 8.0, w: W, ..row };
+            self.items.push(Item::Button(r, label.into(), Act::Size(larger), Face::Plain));
+        }
+        self.y += 30.0;
     }
 
     fn switch(&mut self, label: &str, act: Act, on: bool) {
@@ -529,6 +544,7 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             f.switch("Звук, когда приходит сообщение", Act::Sound, s.sound);
             f.switch("Плавная анимация (выключите, если компьютер тормозит)", Act::Smooth, s.smooth);
             f.switch("Уведомления Windows от браузеров, Telegram и MAX (лучше выключить)", Act::Notices, v.notices);
+            f.size(s.size.min(v.largest));
         }
         Page::HelpMoods => {
             f.text("Что я показываю", Style::Head, 16.0);
@@ -562,7 +578,7 @@ pub fn build(page: Page, v: &View, c: &Canvas, fonts: &Fonts) -> Vec<Item> {
             );
             f.answer("Крестик", "Убирает карточку насовсем, даже если не ответили. Нажимайте, только когда отвечать не нужно.");
             f.answer("Каждое утро", "Загляните в VK, MAX и Telegram сами: если ночью написали многие, я мог увидеть не всех.");
-            f.answer("Кот мешает?", "Перетащите его мышкой в другое место.");
+            f.answer("Кот мешает или плохо видно?", "Перетащите его мышкой за шкирку. Размер меняется правой кнопкой по мне: «Размер».");
         }
         Page::HelpPersonal => {
             f.text("Личка VK", Style::Head, 12.0);
@@ -865,7 +881,7 @@ mod tests {
         ] {
             for page in all_pages() {
                 let typed = Default::default();
-                let view = View { s, notes: &notes, autostart: false, notices: true, limited, typed: &typed, speech: "", busy: false };
+                let view = View { s, notes: &notes, autostart: false, notices: true, limited, largest: 200, typed: &typed, speech: "", busy: false };
                 let items = build(page, &view, &c, &fonts);
                 let all: Vec<Rect> = items.iter().map(place).collect();
                 for (i, a) in all.iter().enumerate() {

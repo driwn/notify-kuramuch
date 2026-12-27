@@ -7,7 +7,7 @@ static FILE: &[u8] = include_bytes!("../assets/cat.bin");
 pub const W: usize = CAT_W as usize * 2;
 pub const H: usize = CAT_H as usize * 2;
 /// In the order of the file.
-const POSES: [Pose; 7] = [Pose::Sleep, Pose::Awake, Pose::Nervous, Pose::Angry, Pose::Fury, Pose::Blind, Pose::Happy];
+const POSES: [Pose; 8] = [Pose::Sleep, Pose::Awake, Pose::Nervous, Pose::Angry, Pose::Fury, Pose::Blind, Pose::Happy, Pose::Held];
 
 /// All frames of one pose. Only the current pose is kept unpacked, that is half a megabyte to 1.3 MB.
 struct Reel {
@@ -126,6 +126,20 @@ mod tests {
             let still = frames.windows(2).filter(|f| f[0] == f[1]).count();
             assert!(still * 4 <= count, "{pose:?} stands still in {still} of {count}");
         }
+    }
+
+    #[test]
+    fn every_lean_has_its_frames() {
+        use crate::stage::{LEANS, PAWS};
+        let frames = load(Pose::Held).frames;
+        assert_eq!(frames.len(), LEANS * PAWS * W * H);
+        // His feet are where the frame says: from the left to the right.
+        let feet = |lean: usize| {
+            let rows = &frames[lean * PAWS * W * H..][W * H * 3 / 4..W * H];
+            let filled: Vec<usize> = rows.iter().enumerate().filter(|(_, c)| **c > 0).map(|(i, _)| i % W).collect();
+            filled.iter().sum::<usize>() / filled.len()
+        };
+        assert!((1..LEANS).all(|l| feet(l) > feet(l - 1)));
     }
 
     #[test]

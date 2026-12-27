@@ -1,5 +1,5 @@
 //! Everything kept between runs lives in %APPDATA%\Kotik. Passwords and keys are encrypted.
-use crate::{community, inbox::Source, mail, registry, secrets, telegram, text::unix_now};
+use crate::{community, inbox::Source, layout::SIZES, mail, registry, secrets, telegram, text::unix_now};
 use std::{
     fs,
     io::Write,
@@ -28,6 +28,8 @@ pub struct Settings {
     pub sound: bool,
     /// Smooth motion; without it the cat changes once a second.
     pub smooth: bool,
+    /// How large the cat and the cards are, in percent, one of `layout::SIZES`.
+    pub size: u32,
     /// Personal VK messages.
     pub personal: Watched,
     pub mail: Option<mail::Account>,
@@ -46,6 +48,7 @@ impl Default for Settings {
             corner: None,
             sound: true,
             smooth: true,
+            size: 100,
             personal: Watched::default(),
             mail: None,
             community: None,
@@ -94,6 +97,7 @@ fn parse(text: &str) -> Settings {
         corner: get("corner").and_then(|v| v.split_once(',')).and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))),
         sound: get("sound") != Some("0"),
         smooth: get("smooth") != Some("0"),
+        size: number("size").and_then(|v| SIZES.into_iter().find(|s| *s as i64 == v)).unwrap_or(100),
         personal: Watched { on: flag("personal"), proven: flag("personal_signed") },
         mail: get("mail")
             .filter(|a| !a.is_empty())
@@ -113,8 +117,8 @@ fn parse(text: &str) -> Settings {
 fn print(s: &Settings) -> Option<String> {
     let line = |v: &str| v.replace(['\r', '\n'], " ");
     let mut out = format!(
-        "sound={}\nsmooth={}\npersonal={}\npersonal_signed={}\nmax={}\nmax_signed={}\n",
-        s.sound as u8, s.smooth as u8, s.personal.on as u8, s.personal.proven as u8, s.max.on as u8, s.max.proven as u8
+        "sound={}\nsmooth={}\nsize={}\npersonal={}\npersonal_signed={}\nmax={}\nmax_signed={}\n",
+        s.sound as u8, s.smooth as u8, s.size, s.personal.on as u8, s.personal.proven as u8, s.max.on as u8, s.max.proven as u8
     );
     if let Some((x, y)) = s.corner {
         out += &format!("corner={x},{y}\n");
@@ -173,6 +177,10 @@ pub fn load() -> Option<Settings> {
 }
 
 pub fn save(s: &Settings) {
+    // Tests must not change the settings of a real cat on the same computer.
+    if cfg!(test) {
+        return;
+    }
     match print(s) {
         Some(text) => write("settings.txt", &text),
         None => log("settings not saved: Windows refused to encrypt"),
@@ -234,6 +242,7 @@ mod tests {
             corner: Some((-300, 1040)),
             sound: false,
             smooth: false,
+            size: 150,
             personal: Watched { on: false, proven: true },
             mail: Some(mail::Account { address: "shop@mail.ru".into(), password: "p=a\"s s".into(), since: 5 }),
             community: Some(community::Account { token: "vk1.a.key".into(), group: 42, name: "Ленина 5 = центр".into(), since: 6 }),
@@ -271,7 +280,7 @@ mod tests {
 
     #[test]
     fn broken_settings_fall_back_to_defaults() {
-        assert_eq!(parse("corner=abc\nwhat\n=\nsound\nmail=a@b.ru\nmail_password=\nvk_key="), Settings::default());
+        assert_eq!(parse("corner=abc\nsize=7000\nwhat\n=\nsound\nmail=a@b.ru\nmail_password=\nvk_key="), Settings::default());
     }
 
     #[test]

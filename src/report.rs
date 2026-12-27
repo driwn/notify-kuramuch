@@ -154,7 +154,8 @@ fn journal(log: &str, room: usize) -> String {
 
 fn compose(s: &Settings, notes: Option<&[Option<String>; Source::COUNT]>, list: &[Crash], log: &str) -> String {
     let scale = unsafe { GetDpiForSystem() } * 100 / 96;
-    let mut out = format!("Отчёт Мистера Курамыча {VERSION}\n{}, {}, экран {scale}%\n", local_time(unix_now()), windows_version());
+    let mut out =
+        format!("Отчёт Мистера Курамыча {VERSION}\n{}, {}, экран {scale}%, размер {}%\n", local_time(unix_now()), windows_version(), s.size);
     if let Some(age) = crash::age() {
         let window = if wizard::window().is_some() { "открыто" } else { "закрыто" };
         let memory = private_bytes() as f64 / 1_048_576.0;

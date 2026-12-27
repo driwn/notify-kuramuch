@@ -69,6 +69,8 @@ pub enum Pose {
     Blind,
     /// The queue has just become empty.
     Happy,
+    /// Hangs by the scruff while somebody drags him.
+    Held,
 }
 
 #[derive(Default)]

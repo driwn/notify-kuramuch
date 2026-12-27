@@ -112,6 +112,7 @@ pub fn motion(path: &str, scale: f32) -> Result<()> {
         (Pose::Angry, Pose::Happy),
         (Pose::Happy, Pose::Sleep),
         (Pose::Sleep, Pose::Blind),
+        (Pose::Awake, Pose::Held),
     ];
     let p = Painter::new(scale)?;
     let (w, h) = ((CAT.w * scale) as usize, (CAT.h * scale) as usize);
@@ -122,6 +123,8 @@ pub fn motion(path: &str, scale: f32) -> Result<()> {
         for i in 0..FRAMES {
             p.paint(&s, Instant::now(), i % 2 == 1)?; // both ways of painting must look the same
             sheet.put(&p, CAT, i * w, row * (h + 6));
+            // The hand pulls him to the right and stops.
+            s.hand = if (2..5).contains(&i) { 160.0 } else { 0.0 };
             s.advance(0.2, &[], None, to);
         }
     }

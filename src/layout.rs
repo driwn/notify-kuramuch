@@ -10,6 +10,21 @@ const MORE_H: f32 = 22.0;
 const NOTE_H: f32 = 40.0;
 pub const HEIGHT: f32 = MAX_CARDS as f32 * (CARD_H + GAP) + MORE_H + GAP + NOTE_H + GAP + CAT_H;
 
+/// Where he is held when dragged, from the top left corner of his place.
+const SCRUFF: (f32, f32) = (CAT_W / 2.0, 6.0);
+/// How far the mouse goes until he hangs exactly under it.
+const PULL: f32 = 40.0;
+
+/// Sizes to choose from, in percent.
+pub const SIZES: [u32; 6] = [75, 100, 125, 150, 175, 200];
+
+/// The largest size up to the wanted one with which all rows fit the height of the screen. `scale`
+/// is how many pixels a unit takes at 100%, and this size is always allowed.
+pub fn fitting(wanted: u32, scale: f32, height: i32) -> u32 {
+    let fits = |s: u32| s <= 100 || HEIGHT * scale * s as f32 / 100.0 <= height as f32;
+    SIZES.into_iter().rev().find(|s| *s <= wanted && fits(*s)).unwrap_or(100)
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rect {
     pub x: f32,
@@ -83,6 +98,15 @@ impl Layout {
     }
 }
 
+/// Where the corner of the window goes when he is dragged: from wherever he was grabbed, the mouse
+/// slides to his scruff. `far` is the longest way it has been from there, all in pixels.
+pub fn carried(corner: (i32, i32), grabbed: (i32, i32), cursor: (i32, i32), far: i32, scale: f32) -> (i32, i32) {
+    let scruff = (corner.0 as f32 - (CAT_W - SCRUFF.0) * scale, corner.1 as f32 - (CAT_H - SCRUFF.1) * scale);
+    let part = (far as f32 / (PULL * scale)).min(1.0);
+    let go = |corner: i32, grabbed: i32, cursor: i32, scruff: f32| corner + cursor - grabbed + ((grabbed as f32 - scruff) * part).round() as i32;
+    (go(corner.0, grabbed.0, cursor.0, scruff.0), go(corner.1, grabbed.1, cursor.1, scruff.1))
+}
+
 /// Keeps the window's bottom right corner on the visible desktop.
 pub fn clamp_corner((right, bottom): (i32, i32), (l, t, r, b): (i32, i32, i32, i32), cat: (i32, i32)) -> (i32, i32) {
     (right.min(r).max(l + cat.0), bottom.min(b).max(t + cat.1))
@@ -118,6 +142,26 @@ mod tests {
         assert_eq!(l.hit(10.0, c.y - 3.0), Hit::Nothing);
         assert_eq!(l.hit(100.0, HEIGHT - CAT_H - 20.0), Hit::Note);
         assert_eq!(layout(0, false).hit(100.0, HEIGHT - CAT_H - 20.0), Hit::Nothing);
+    }
+
+    #[test]
+    fn sizes_fit_the_screen() {
+        assert_eq!(fitting(200, 1.0, 1040), 200);
+        assert_eq!(fitting(200, 1.0, 728), 125, "a low screen of an old PC");
+        assert_eq!(fitting(200, 1.5, 700), 100, "never smaller than it was before sizes came");
+        assert_eq!((fitting(75, 1.0, 728), fitting(130, 1.0, 1040), fitting(3, 1.0, 1040)), (75, 125, 100));
+    }
+
+    #[test]
+    fn hangs_by_the_scruff() {
+        for scale in [0.75, 1.0, 2.0] {
+            let scruff = |corner: (i32, i32)| (corner.0 as f32 - 66.0 * scale, corner.1 as f32 - 114.0 * scale);
+            let (corner, grabbed) = ((1900, 1000), (1880, 990));
+            assert_eq!(carried(corner, grabbed, grabbed, 0, scale), corner, "nothing jumps at first");
+            let there = (grabbed.0 - 300, grabbed.1 - 200);
+            let (x, y) = scruff(carried(corner, grabbed, there, 300, scale));
+            assert!((x - there.0 as f32).abs() <= 1.0 && (y - there.1 as f32).abs() <= 1.0, "{x} {y}");
+        }
     }
 
     #[test]

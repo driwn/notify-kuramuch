@@ -31,8 +31,8 @@ mod wire;
 mod wizard;
 mod worker;
 
-use inbox::{Inbox, Key, Source};
-use layout::{clamp_corner, Hit, CAT_H, CAT_W};
+use inbox::{Inbox, Key, Pose, Source};
+use layout::{carried, clamp_corner, fitting, Hit, CAT_H, CAT_W, SIZES};
 use paint::Painter;
 use settings::{log, Settings};
 use stage::Stage;
@@ -74,7 +74,11 @@ struct Press {
     key: Option<Key>,
     cursor: (i32, i32),
     corner: (i32, i32),
+    /// The cat is being dragged.
     moved: bool,
+    /// Where the mouse was the last time, and the longest way it has been from the start.
+    last: i32,
+    far: i32,
 }
 
 /// What has to be done after a click, once the app is no longer borrowed.
@@ -139,6 +143,44 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 impl App {
+    /// Drawn and in his place, but not watching anything yet.
+    fn new(hwnd: HWND, settings: Settings) -> Result<Self> {
+        let (events_in, events) = channel();
+        let now = Instant::now();
+        let mut app = App {
+            hwnd,
+            painter: Painter::new(scale_of_screen())?,
+            stage: Stage::default(),
+            corner: settings.corner.unwrap_or_else(default_corner),
+            settings,
+            inbox: Inbox::default(),
+            press: None,
+            notes: Default::default(),
+            workers: Default::default(),
+            generation: Default::default(),
+            pages: Vec::new(),
+            events_in,
+            events,
+            dismissed: settings::load_dismissed(),
+            happy_until: None,
+            shifted: None,
+            crashed: crash::unseen(),
+            answer: None,
+            last_tick: now,
+            last_full: None,
+            last_second: now,
+            pause: 0,
+            memory: (0, false),
+            tray: Tray::new(hwnd),
+            taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        };
+        app.inbox.load_dismissed(&app.dismissed);
+        app.resize();
+        app.tick();
+        app.place(app.corner);
+        Ok(app)
+    }
+
     /// The way events of a source take to this window.
     fn emitter(&self, source: Source) -> impl Fn(Event) + 'static {
         let (out, generation, window) = (self.events_in.clone(), self.generation[source as usize], self.hwnd.0 as isize);
@@ -255,7 +297,8 @@ impl App {
         }
         let note = self.note();
         let happy = self.happy_until.is_some_and(|t| now < t);
-        let pose = self.inbox.pose(now, self.is_blind(), happy);
+        let held = self.press.as_ref().is_some_and(|p| p.moved);
+        let pose = if held { Pose::Held } else { self.inbox.pose(now, self.is_blind(), happy) };
         let dt = if self.settings.smooth { dt.min(0.25) } else { STEP };
         self.stage.advance(dt, &self.inbox.cards, note.as_deref(), pose);
 
@@ -340,18 +383,53 @@ impl App {
         if matches!(hit, Hit::Card(_) | Hit::Close(_)) && self.shifted.is_some_and(|t| t.elapsed() < SETTLE) {
             hit = Hit::Nothing;
         }
-        self.press = Some(Press { hit, key: self.key(hit), cursor: cursor(), corner: self.corner, moved: false });
+        let cursor = cursor();
+        self.press = Some(Press { hit, key: self.key(hit), cursor, corner: self.corner, moved: false, last: cursor.0, far: 0 });
         unsafe { SetCapture(self.hwnd) };
     }
 
     fn drag(&mut self) {
         let Some(p) = self.press.as_mut().filter(|p| p.hit == Hit::Cat) else { return };
-        let now = cursor();
-        let (dx, dy) = (now.0 - p.cursor.0, now.1 - p.cursor.1);
-        p.moved |= dx.abs().max(dy.abs()) > DRAG_FROM;
-        if p.moved {
-            let corner = (p.corner.0 + dx, p.corner.1 + dy);
-            self.place(corner);
+        let (now, scale) = (cursor(), self.painter.scale);
+        p.far = p.far.max((now.0 - p.cursor.0).abs()).max((now.1 - p.cursor.1).abs());
+        if p.far <= DRAG_FROM {
+            return;
+        }
+        let first = !std::mem::replace(&mut p.moved, true);
+        self.stage.hand += (now.0 - std::mem::replace(&mut p.last, now.0)) as f32 / scale;
+        let corner = carried(p.corner, p.cursor, now, p.far, scale);
+        self.place(corner);
+        // Windows sends timers only when there is nothing else to do, and a moving mouse is a lot to do.
+        if first || self.settings.smooth && self.last_tick.elapsed() >= Duration::from_millis(stage::HANGING as u64) {
+            self.tick();
+        }
+    }
+
+    /// The end of dragging, whoever has ended it.
+    fn put_down(&mut self) {
+        if self.press.take_if(|p| p.moved).is_some() {
+            self.settings.corner = Some(self.corner);
+            settings::save(&self.settings);
+            self.resize(); // the screen may be another one now
+            self.tick();
+        }
+    }
+
+    /// Draws everything in the size from the settings, as far as the screen allows.
+    fn resize(&mut self) {
+        let scale = scale_of_screen();
+        let scale = scale * fitting(self.settings.size, scale, room(self.corner)) as f32 / 100.0;
+        if scale == self.painter.scale {
+            return;
+        }
+        match Painter::new(scale) {
+            Ok(p) => {
+                self.painter = p;
+                self.last_full = None;
+                self.tick();
+                self.place(self.corner);
+            }
+            Err(e) => log(&format!("size {scale}: {e}")),
         }
     }
 
@@ -364,12 +442,8 @@ impl App {
     }
 
     fn release(&mut self, lp: LPARAM) -> Option<Click> {
+        self.put_down();
         let p = self.press.take()?;
-        if p.moved {
-            self.settings.corner = Some(self.corner);
-            settings::save(&self.settings);
-            return None;
-        }
         let (index, open) = match self.hit(lp) {
             hit if hit != p.hit || self.key(hit) != p.key => return None,
             Hit::Close(i) => (i, false),
@@ -415,6 +489,7 @@ impl App {
         let corner = self.settings.corner;
         let old = std::mem::replace(&mut self.settings, Settings { corner, ..new });
         settings::save(&self.settings);
+        self.resize();
         let s = &self.settings;
         let changed = [s.personal.on != old.personal.on, s.community != old.community, s.mail != old.mail, s.bot != old.bot, s.max.on != old.max.on];
         if s.bot != old.bot {
@@ -456,6 +531,14 @@ fn yellow_card<'a>(notes: impl Iterator<Item = &'a String>, crashed: bool) -> Op
 }
 
 fn cursor() -> (i32, i32) {
+    #[cfg(test)]
+    return tests::MOUSE.get();
+    #[cfg(not(test))]
+    real_cursor()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn real_cursor() -> (i32, i32) {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
     (p.x, p.y)
@@ -466,6 +549,27 @@ fn desktop() -> (i32, i32, i32, i32) {
     let m = |i| unsafe { GetSystemMetrics(i) };
     let (l, t) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN));
     (l, t, l + m(SM_CXVIRTUALSCREEN), t + m(SM_CYVIRTUALSCREEN))
+}
+
+/// How many pixels a unit takes at the size of 100%.
+fn scale_of_screen() -> f32 {
+    unsafe { GetDpiForSystem() as f32 / 96.0 }
+}
+
+/// The height of the screen the cat sits on, without the taskbar.
+fn room(corner: (i32, i32)) -> i32 {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: corner.0 - 1, y: corner.1 - 1 }, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcWork.bottom - info.rcWork.top
+}
+
+/// The largest size the screen has room for.
+fn largest_size() -> u32 {
+    let corner = with_app(|a| a.corner).unwrap_or_else(default_corner);
+    fitting(u32::MAX, scale_of_screen(), room(corner))
 }
 
 fn default_corner() -> (i32, i32) {
@@ -510,6 +614,9 @@ fn menu(hwnd: HWND) -> Result<()> {
     const REPORT: usize = 8;
     const VK: usize = 9;
     const MAX: usize = 10;
+    const SIZE: usize = 20;
+    let most = largest_size();
+    let size = with_app(|a| a.settings.size).unwrap_or(100).min(most);
     let (sound, smooth, vk, max) =
         with_app(|a| (a.settings.sound, a.settings.smooth, a.settings.personal.on, a.settings.max.on)).unwrap_or((true, true, false, false));
     let auto = settings::autostart();
@@ -530,6 +637,13 @@ fn menu(hwnd: HWND) -> Result<()> {
         AppendMenuW(m, MF_STRING, REPORT, w!("Скопировать отчёт об ошибке"))?;
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(m, MF_STRING, HOME, w!("Вернуть кота в угол экрана"))?;
+        let sizes = CreatePopupMenu()?;
+        for (i, percent) in SIZES.into_iter().enumerate() {
+            let there = if percent > most { MF_GRAYED } else { MF_STRING };
+            let name = format!("{percent}%{}", if percent == 100 { ", обычный" } else { "" });
+            AppendMenuW(sizes, mark(percent == size) | there, SIZE + i, &HSTRING::from(name))?;
+        }
+        AppendMenuW(m, MF_POPUP, sizes.0 as usize, w!("Размер"))?;
         AppendMenuW(m, mark(sound), SOUND, w!("Звук"))?;
         AppendMenuW(m, mark(smooth), SMOOTH, w!("Плавная анимация"))?;
         AppendMenuW(m, mark(auto), AUTOSTART, w!("Запускать вместе с Windows"))?;
@@ -547,14 +661,20 @@ fn menu(hwnd: HWND) -> Result<()> {
         VK | MAX => {
             web::show(if chosen == VK { Source::Personal } else { Source::Max }, None);
         }
-        SOUND | SMOOTH => {
-            with_app(|a| {
-                let flag = if chosen == SOUND { &mut a.settings.sound } else { &mut a.settings.smooth };
-                *flag = !*flag;
-                settings::save(&a.settings);
+        SOUND | SMOOTH | SIZE.. => {
+            let now = with_app(|a| {
+                let s = &mut a.settings;
+                match chosen {
+                    SOUND => s.sound = !s.sound,
+                    SMOOTH => s.smooth = !s.smooth,
+                    _ => s.size = SIZES.get(chosen - SIZE).copied().unwrap_or(s.size),
+                }
+                settings::save(s);
+                a.resize();
+                (a.settings.sound, a.settings.smooth, a.settings.size)
             });
-            if let Some((sound, smooth)) = with_app(|a| (a.settings.sound, a.settings.smooth)) {
-                wizard::sync(sound, smooth);
+            if let Some((sound, smooth, size)) = now {
+                wizard::sync(sound, smooth, size);
             }
         }
         HOME => {
@@ -562,6 +682,7 @@ fn menu(hwnd: HWND) -> Result<()> {
                 a.place(default_corner());
                 a.settings.corner = None;
                 settings::save(&a.settings);
+                a.resize();
             });
         }
         AUTOSTART => settings::set_autostart(!auto),
@@ -623,8 +744,18 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 log(&format!("menu: {e}"));
             }
         }
+        // Something else has taken the mouse: nobody will tell when the button goes up.
+        WM_CAPTURECHANGED => {
+            with_app(|a| {
+                a.put_down();
+                a.press = None;
+            });
+        }
         WM_DISPLAYCHANGE => {
-            with_app(|a| a.place(a.corner));
+            with_app(|a| {
+                a.place(a.corner);
+                a.resize();
+            });
         }
         WM_CLOSE => close(),
         WM_ENDSESSION if wp.0 != 0 => {
@@ -678,38 +809,7 @@ fn run() -> Result<()> {
         }
         notices::keep_off();
         let settings = saved.unwrap_or_default();
-        let (events_in, events) = channel();
-        let now = Instant::now();
-        let mut app = App {
-            hwnd,
-            painter: Painter::new(GetDpiForSystem() as f32 / 96.0)?,
-            stage: Stage::default(),
-            corner: settings.corner.unwrap_or_else(default_corner),
-            settings,
-            inbox: Inbox::default(),
-            press: None,
-            notes: Default::default(),
-            workers: Default::default(),
-            generation: Default::default(),
-            pages: Vec::new(),
-            events_in,
-            events,
-            dismissed: settings::load_dismissed(),
-            happy_until: None,
-            shifted: None,
-            crashed: crash::unseen(),
-            answer: None,
-            last_tick: now,
-            last_full: None,
-            last_second: now,
-            pause: 0,
-            memory: (0, false),
-            tray: Tray::new(hwnd),
-            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
-        };
-        app.inbox.load_dismissed(&app.dismissed);
-        app.tick();
-        app.place(app.corner);
+        let mut app = App::new(hwnd, settings)?;
         Source::ALL.into_iter().for_each(|s| app.start(s));
         APP.with(|a| *a.borrow_mut() = Some(app));
         update_pages();
@@ -763,5 +863,81 @@ fn main() {
     if let Err(e) = result {
         log(&format!("stopped: {e}"));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local!(pub static MOUSE: Cell<(i32, i32)> = const { Cell::new((0, 0)) });
+
+    /// A real window with a real picture, only the mouse is made up.
+    fn cat(size: u32, corner: (i32, i32)) -> App {
+        let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let none = (HWND::default(), HMENU::default(), HINSTANCE::default());
+        let hwnd = unsafe { CreateWindowExW(style, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1, 1, none.0, none.1, none.2, None) }.unwrap();
+        App::new(hwnd, Settings { size, corner: Some(corner), ..Default::default() }).unwrap()
+    }
+
+    fn window(a: &App) -> (i32, i32, i32, i32) {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(a.hwnd, &mut r) }.unwrap();
+        (r.right - r.left, r.bottom - r.top, r.right, r.bottom)
+    }
+
+    /// Where the mouse is inside of the window, as messages tell it.
+    fn point(a: &App) -> LPARAM {
+        let ((x, y), (w, h, right, bottom)) = (MOUSE.get(), window(a));
+        LPARAM(((y - bottom + h) << 16 | (x - right + w) & 0xFFFF) as isize)
+    }
+
+    fn go(a: &mut App, x: i32, y: i32) {
+        MOUSE.set((x, y));
+        a.drag();
+    }
+
+    #[test]
+    fn he_is_carried_by_the_scruff_and_put_down() {
+        let (l, t, ..) = desktop();
+        let at = |x: i32, y: i32| (l + x, t + y);
+        let mut a = cat(100, at(600, 650));
+        let before = window(&a);
+        MOUSE.set(at(560, 620));
+        a.press(point(&a));
+        assert!(a.press.as_ref().is_some_and(|p| p.hit == Hit::Cat));
+        go(&mut a, l + 562, t + 621);
+        assert!(window(&a) == before && a.stage.pose != Pose::Held, "a click is not a drag");
+        for i in 0..20 {
+            go(&mut a, l + 560 - i * 10, t + 620 - i * 10);
+        }
+        assert_eq!(a.stage.pose, Pose::Held);
+        let s = a.painter.scale;
+        let scruff = (a.corner.0 as f32 - 66.0 * s, a.corner.1 as f32 - 114.0 * s);
+        let mouse = MOUSE.get();
+        assert!((scruff.0 - mouse.0 as f32).abs() <= 1.0 && (scruff.1 - mouse.1 as f32).abs() <= 1.0, "{scruff:?} {mouse:?}");
+        assert_eq!((window(&a).2, window(&a).3), a.corner, "the window is where he thinks it is");
+        assert!(a.release(point(&a)).is_none());
+        assert!(a.stage.pose == Pose::Sleep && a.press.is_none() && a.settings.corner == Some(a.corner));
+        let there = a.corner;
+        go(&mut a, l + 300, t + 300);
+        assert_eq!(a.corner, there, "he does not follow a mouse that let him go");
+    }
+
+    #[test]
+    fn a_new_size_keeps_him_in_his_corner() {
+        let (l, t, ..) = desktop();
+        let mut a = cat(100, (l + 700, t + 700));
+        let usual = window(&a);
+        assert_eq!((usual.2, usual.3), (l + 700, t + 700));
+        for size in [75, 125, 200, 100] {
+            a.settings.size = size;
+            a.resize();
+            let (now, k) = (window(&a), fitting(size, scale_of_screen(), room(a.corner)) as f32 / 100.0);
+            assert_eq!((now.2, now.3), (l + 700, t + 700));
+            assert!((now.0 as f32 - usual.0 as f32 * k).abs() <= 1.0 && (now.1 as f32 - usual.1 as f32 * k).abs() <= 1.5, "{size}: {now:?}");
+            assert!(now.1 <= room(a.corner).max(usual.1), "all rows fit the screen");
+        }
     }
 }

@@ -9,7 +9,7 @@ cargo build --release                          # target/release/kuramych.exe
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
-cargo test --release leak_blind -- --ignored --nocapture              # memory, up to 4 minutes; also leak_card, leak_asleep, leak_family, leak_window
+cargo test --release leak_blind -- --ignored --nocapture              # memory, up to 4 minutes; also leak_card, leak_asleep, leak_family, leak_window, leak_size
 cargo test --release speed -- --ignored --nocapture                   # cost of a frame
 cargo test online -- --ignored                                        # real servers, no accounts needed
 kuramych.exe --render out.bmp [scale]          # all moods with cards
@@ -82,6 +82,8 @@ To read a report: check out the commit in its first line ("+" means there were u
 - **An activation context left on inside a window procedure kills the program** (0xC015000F, no panic in the log). The manifest in the exe makes such contexts unnecessary, do not bring them back.
 - **Mail.ru access type** must be «Полный доступ к Почте». Since 2026 some mailboxes get app passwords only with a paid Mail Space subscription.
 - **Labels and links of VK and Telegram in the setup** (`?act=tokens`, «Уведомления на рабочем столе») come from docs and search, not from the logged-in pages. See `PLAN.md`.
+- **The size** is one factor on top of the scale of the screen, everything is laid out in units. A new size means a new `Painter`. `layout::fitting` never lets the window with all rows get higher than the screen.
+- **The mouse cannot be moved in session 0**: tests of `main.rs` make it up, the window and the drawing in them are real.
 - **Direct2D runs in software mode**: about 4 MB against about 30 MB on the GPU. It fills about 4 MB of caches in steps at random moments and then stays under that ceiling, so growth in the first hour is not a leak. `leak.rs` has the measured limit. In session 0 the cat takes 8 to 12 MB (10 MB with the setup window open since 1.1.0, 21 MB before), mail adds 2 MB, opening links 1.5 MB. On the owner's PC a report showed 36.7 MB after 21 minutes; not explained yet, see `PLAN.md`.
 
 ## Rules
@@ -95,5 +97,5 @@ To read a report: check out the commit in its first line ("+" means there were u
 - A refusal (wrong password, wrong key) is `Fail::slow`: retrying often may lock the account.
 - `restore` in `notices.rs` must keep undoing what version 1.0 did to the browsers, and `turn` only its own changes. Tests use a throwaway key under HKCU, never the real policies.
 - Do not borrow the app (`with_app`) around a menu, a message box or anything with its own message loop.
-- The cat is pixel art by the owner (`assets/новый курамыч`), animated at five frames a second at the owner's request. Moods without a picture (nervous, blind) are put together from the others in `tools/sprites.js`.
+- The cat is pixel art by the owner (`assets/новый курамыч`), animated at five frames a second at the owner's request. Moods without a picture (nervous, blind) are put together from the others in `tools/sprites.js`. So is the cat held by the scruff: the head of the angry picture with the eyes of the calm one, limbs drawn in code. His 14 frames are not a film: `Stage::frame` picks one of seven leans by how the hand moves, so he is redrawn about 30 times a second, but only while he is dragged.
 - Text on the screen is Russian and says what to do. Code, comments and commits are in English.

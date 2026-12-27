@@ -4,7 +4,7 @@ use crate::{
     canvas::Canvas,
     clipboard, community,
     inbox::{Pose, Source},
-    layout::Rect,
+    layout::{Rect, SIZES},
     mail, notices,
     pages::{self, Act, Face, Field, Fonts, Item, Link, Page, Touch, View},
     report,
@@ -123,10 +123,10 @@ pub fn note(source: Source, note: Option<String>) {
     }
 }
 
-/// These two can also be changed in the menu.
-pub fn sync(sound: bool, smooth: bool) {
+/// These can also be changed in the menu.
+pub fn sync(sound: bool, smooth: bool, size: u32) {
     let shown = with(|w| {
-        (w.s.sound, w.s.smooth) = (sound, smooth);
+        (w.s.sound, w.s.smooth, w.s.size) = (sound, smooth, size);
         w.page == Page::Done
     });
     if shown == Some(true) {
@@ -160,6 +160,7 @@ impl Wizard {
             autostart: settings::autostart(),
             notices: !notices::are_off(),
             limited: notices::browser_limited(),
+            largest: crate::largest_size(),
             typed: &self.typed,
             speech: &self.speech,
             busy: self.busy,
@@ -720,6 +721,21 @@ fn act(act: Act) {
             apply(|s| s.smooth = !s.smooth);
             rebuild();
         }
+        Act::Size(larger) => {
+            let most = crate::largest_size();
+            let now = s.size.min(most);
+            let mut sizes = SIZES.into_iter().filter(|z| *z <= most);
+            let next = if larger { sizes.find(|z| *z > now) } else { sizes.rfind(|z| *z < now) };
+            match next {
+                Some(size) => {
+                    apply(|s| s.size = size);
+                    rebuild();
+                    say("Посмотрите на меня на экране: так удобно?", Pose::Awake);
+                }
+                None if larger => say("Больше нельзя: карточки не поместятся на экран.", Pose::Awake),
+                None => say("Меньше нельзя: карточки будет не прочитать.", Pose::Awake),
+            }
+        }
         Act::CopyReport => {
             let notes = with(|w| w.notes.clone());
             if report::copy(window().unwrap_or_default(), &s, notes.as_ref()) {
@@ -850,7 +866,7 @@ pub fn pictures(scale: f32) -> Result<Vec<(String, Canvas)>> {
         let mut stage = Stage::default();
         (0..80).for_each(|_| stage.advance(0.031, &[], None, pose));
         let speech = speech.unwrap_or(page.hint(s));
-        let view = View { s, notes, autostart: true, notices: true, limited: false, typed, speech, busy: false };
+        let view = View { s, notes, autostart: true, notices: true, limited: false, largest: 200, typed, speech, busy: false };
         let items = pages::build(page, &view, &canvas, &fonts);
         canvas.draw(None, || pages::paint(&canvas, &fonts, &items, &view, &stage, None))?;
         all.push((name.to_owned(), canvas));
@@ -1045,6 +1061,24 @@ mod tests {
     }
 
     #[test]
+    fn size_goes_step_by_step() {
+        open(HWND::default(), Settings::default(), Default::default(), false).unwrap();
+        go(Page::Done);
+        let size = || with(|w| w.s.size).unwrap();
+        act(Act::Size(false));
+        assert_eq!(size(), 75);
+        act(Act::Size(false));
+        assert!(size() == 75 && speech().contains("Меньше нельзя"), "{}", speech());
+        for _ in SIZES {
+            act(Act::Size(true));
+        }
+        assert!(size() == crate::largest_size() && speech().contains("Больше нельзя"), "{}", speech());
+        let shown = with(|w| w.items.iter().any(|i| matches!(i, Item::Text(_, t, _) if t.ends_with(&format!(" {}%", w.s.size)))));
+        assert_eq!(shown, Some(true));
+        close();
+    }
+
+    #[test]
     fn passwords_are_never_drawn() {
         let shown = |s: &str| -> usize {
             let c = Canvas::new(pages::WIDTH, pages::HEIGHT, 1.0).unwrap();
@@ -1057,6 +1091,7 @@ mod tests {
                 autostart: false,
                 notices: true,
                 limited: false,
+                largest: 200,
                 typed: &typed,
                 speech: "",
                 busy: false,
