@@ -28,6 +28,8 @@ pub struct Stage {
     pub note: String,
     pub note_shown: f32,
     pub more: usize,
+    /// What is written on the button under the cat.
+    pub button: Option<String>,
     pub pose: Pose,
     /// When the pose began, in seconds since the start.
     since: f64,

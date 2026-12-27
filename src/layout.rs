@@ -8,7 +8,10 @@ pub const CARD_H: f32 = 70.0;
 const GAP: f32 = 7.0;
 const MORE_H: f32 = 22.0;
 const NOTE_H: f32 = 40.0;
-pub const HEIGHT: f32 = MAX_CARDS as f32 * (CARD_H + GAP) + MORE_H + GAP + NOTE_H + GAP + CAT_H;
+/// The rows and the cat. Below him there is room for one button.
+pub const ROWS: f32 = MAX_CARDS as f32 * (CARD_H + GAP) + MORE_H + GAP + NOTE_H + GAP + CAT_H;
+pub const BELOW: f32 = 32.0;
+pub const HEIGHT: f32 = ROWS + BELOW;
 
 /// Where he is held when dragged, from the top left corner of his place.
 const SCRUFF: (f32, f32) = (CAT_W / 2.0, 6.0);
@@ -21,7 +24,7 @@ pub const SIZES: [u32; 6] = [75, 100, 125, 150, 175, 200];
 /// The largest size up to the wanted one with which all rows fit the height of the screen. `scale`
 /// is how many pixels a unit takes at 100%, and this size is always allowed.
 pub fn fitting(wanted: u32, scale: f32, height: i32) -> u32 {
-    let fits = |s: u32| s <= 100 || HEIGHT * scale * s as f32 / 100.0 <= height as f32;
+    let fits = |s: u32| s <= 100 || ROWS * scale * s as f32 / 100.0 <= height as f32;
     SIZES.into_iter().rev().find(|s| *s <= wanted && fits(*s)).unwrap_or(100)
 }
 
@@ -45,13 +48,17 @@ pub enum Hit {
     Card(usize),
     Note,
     Cat,
+    Update,
     Nothing,
 }
 
-pub const CAT: Rect = Rect { x: WIDTH - CAT_W, y: HEIGHT - CAT_H, w: CAT_W, h: CAT_H };
+pub const CAT: Rect = Rect { x: WIDTH - CAT_W, y: ROWS - CAT_H, w: CAT_W, h: CAT_H };
+
+/// The button under the cat, there only when a new version is out.
+pub const BUTTON: Rect = Rect { x: WIDTH - CAT_W + 1.0, y: ROWS + 4.0, w: CAT_W - 2.0, h: BELOW - 5.0 };
 
 /// The whole floor: the furious cat runs all over it.
-pub const FLOOR: Rect = Rect { x: 0.0, y: HEIGHT - CAT_H, w: WIDTH, h: CAT_H };
+pub const FLOOR: Rect = Rect { x: 0.0, y: ROWS - CAT_H, w: WIDTH, h: CAT_H };
 
 pub struct Layout {
     pub cards: Vec<Rect>,
@@ -89,6 +96,9 @@ impl Layout {
         if self.note.is_some_and(|n| n.has(x, y)) {
             return Hit::Note;
         }
+        if BUTTON.has(x, y) {
+            return Hit::Update;
+        }
         // Clicks reach the window only where something is drawn, and on the floor that is the cat.
         if FLOOR.has(x, y) {
             Hit::Cat
@@ -105,6 +115,13 @@ pub fn carried(corner: (i32, i32), grabbed: (i32, i32), cursor: (i32, i32), far:
     let part = (far as f32 / (PULL * scale)).min(1.0);
     let go = |corner: i32, grabbed: i32, cursor: i32, scruff: f32| corner + cursor - grabbed + ((grabbed as f32 - scruff) * part).round() as i32;
     (go(corner.0, grabbed.0, cursor.0, scruff.0), go(corner.1, grabbed.1, cursor.1, scruff.1))
+}
+
+/// The bottom of the cat when there is a button below him: he moves up to make room for it above the
+/// taskbar, but not so far that the upper cards would leave the screen. `work` is its top and bottom.
+pub fn lifted(bottom: i32, work: (i32, i32), scale: f32) -> i32 {
+    let pixels = |v: f32| (v * scale).ceil() as i32;
+    bottom.min((work.1 - pixels(BELOW)).max(work.0 + pixels(ROWS)))
 }
 
 /// Keeps the window's bottom right corner on the visible desktop.
@@ -137,11 +154,21 @@ mod tests {
         let c = l.cards[1];
         assert_eq!(l.hit(c.x + 20.0, c.y + 30.0), Hit::Card(1));
         assert_eq!(l.hit(c.x + c.w - 10.0, c.y + 10.0), Hit::Close(1));
-        assert_eq!(l.hit(WIDTH - 60.0, HEIGHT - 40.0), Hit::Cat);
-        assert_eq!(l.hit(10.0, HEIGHT - 40.0), Hit::Cat, "he may be running there");
+        assert_eq!(l.hit(WIDTH - 60.0, ROWS - 40.0), Hit::Cat);
+        assert_eq!(l.hit(WIDTH - 60.0, ROWS + 15.0), Hit::Update);
+        assert_eq!(l.hit(10.0, ROWS + 15.0), Hit::Nothing);
+        assert_eq!(l.hit(10.0, ROWS - 40.0), Hit::Cat, "he may be running there");
         assert_eq!(l.hit(10.0, c.y - 3.0), Hit::Nothing);
-        assert_eq!(l.hit(100.0, HEIGHT - CAT_H - 20.0), Hit::Note);
-        assert_eq!(layout(0, false).hit(100.0, HEIGHT - CAT_H - 20.0), Hit::Nothing);
+        assert_eq!(l.hit(100.0, ROWS - CAT_H - 20.0), Hit::Note);
+        assert_eq!(layout(0, false).hit(100.0, ROWS - CAT_H - 20.0), Hit::Nothing);
+    }
+
+    #[test]
+    fn makes_room_for_the_button() {
+        assert_eq!(lifted(1036, (0, 1040), 1.0), 1008, "the button ends at the taskbar");
+        assert_eq!(lifted(700, (0, 1040), 1.0), 700, "there is room already");
+        assert_eq!(lifted(1036, (0, 1040), 2.0), 1008, "all cards stay on the screen, the button covers the taskbar");
+        assert_eq!(lifted(-100, (-1080, -40), 1.0), -100, "a screen above the main one");
     }
 
     #[test]

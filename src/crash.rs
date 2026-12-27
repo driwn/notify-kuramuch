@@ -1,6 +1,6 @@
 //! When the program crashes, the reason is written down and a second, tiny process starts it again.
 //! That process is this same exe with "--guard": it only waits, so it sees every kind of end.
-use crate::{report, settings, text::unix_now};
+use crate::{report, settings, text::unix_now, update};
 use std::{
     ffi::c_void,
     fmt::{self, Write},
@@ -187,7 +187,7 @@ pub fn start() {
     let _ = STARTED.set(Instant::now());
     settings::log(&format!("start {VERSION}"));
     settings::remove(LAST_WORDS);
-    settings::remove(CLOSING);
+    forget_closing();
     let guard = std::env::current_exe().and_then(|exe| Command::new(exe).args(["--guard", &std::process::id().to_string()]).spawn());
     if let Err(e) = guard {
         settings::log(&format!("no guard: {e}"));
@@ -197,6 +197,14 @@ pub fn start() {
 /// He was closed on purpose: whatever happens from now on, the guard must not start him again.
 pub fn closing() {
     settings::write(CLOSING, "");
+}
+
+pub fn closed_on_purpose() -> bool {
+    settings::path(CLOSING).is_some_and(|p| p.exists())
+}
+
+pub fn forget_closing() {
+    settings::remove(CLOSING);
 }
 
 /// The end without the last steps of libraries: threads still at work may crash in them.
@@ -280,7 +288,7 @@ fn outlive(id: u32) -> bool {
         return false;
     }
     let words = settings::read(LAST_WORDS).unwrap_or_default();
-    if settings::path(CLOSING).is_some_and(|p| p.exists()) {
+    if closed_on_purpose() {
         settings::log(&format!("crash {code:08X} while closing, not started again: {words}"));
         return false;
     }
@@ -291,6 +299,10 @@ fn outlive(id: u32) -> bool {
     list.truncate(KEPT);
     settings::write(HISTORY, &print(&list));
     settings::write(UNSEEN, "");
+    if update::on_trial() {
+        settings::log("a new version on trial, its watcher decides");
+        return false;
+    }
     if too_often(&list, unix_now()) {
         settings::log("too many crashes, not started again");
         report::offer("Я несколько раз подряд вылетел и больше не запускаюсь.");

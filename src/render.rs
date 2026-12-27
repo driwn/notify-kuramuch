@@ -95,6 +95,7 @@ pub fn scenes(path: &str, scale: f32) -> Result<()> {
     let mut sheet = Sheet::new(step * list.len() + 16, p.size.1 as usize);
     for (i, (n, pose, note)) in list.into_iter().enumerate() {
         let mut s = Stage::default();
+        s.button = (pose == Pose::Happy).then(|| "Обновить до 2.0.0".into());
         (0..60).for_each(|_| s.advance(0.04, &cards[..n], note, pose));
         p.paint(&s, now, false)?;
         sheet.put(&p, Rect { x: 0.0, y: 0.0, w: WIDTH, h: HEIGHT }, 16 + i * step, 0);

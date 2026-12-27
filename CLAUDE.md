@@ -12,6 +12,7 @@ cargo fmt
 cargo test --release leak_blind -- --ignored --nocapture              # memory, up to 4 minutes; also leak_card, leak_asleep, leak_family, leak_window, leak_size
 cargo test --release speed -- --ignored --nocapture                   # cost of a frame
 cargo test online -- --ignored                                        # real servers, no accounts needed
+cargo test --release swaps -- --ignored --nocapture                   # a minute: real updates, a good, a broken and a crashing one; build the release first, no cat may be running
 kuramych.exe --render out.bmp [scale]          # all moods with cards
 kuramych.exe --render-motion out.bmp [scale]   # frames of every change of mood
 kuramych.exe --render-fury out.bmp [scale]     # the run with fire
@@ -49,8 +50,9 @@ Claude's commands run in Windows session 0: no visible windows, no toasts, no sc
 | `tray.rs` | icon next to the clock |
 | `notices.rs` | turns notifications of browsers and messengers in Windows off and on; undoes the browser policies of version 1.0 |
 | `settings.rs`, `secrets.rs`, `registry.rs` | `%APPDATA%\Kotik`, DPAPI, registry |
-| `http.rs`, `text.rs` | HTTPS POST; dates and mail headers |
+| `http.rs`, `text.rs` | HTTPS; dates and mail headers |
 | `crash.rs` | writes down why the program crashed, starts it again (`--guard`) |
+| `update.rs` | asks GitHub for a new version, swaps the exe, brings the old one back if the new one fails |
 | `browsers.rs` | the browsers of this PC, opens a card in the chosen one |
 | `report.rs`, `clipboard.rs` | the error report an employee copies and sends |
 | `render.rs`, `leak.rs` | pictures for developers; test helper |
@@ -61,6 +63,8 @@ A source sends `Event::Snapshot`: everything that waits; what is missing has bee
 `web.rs` calls the engine only when neither the app nor its own state is borrowed: the engine may call back at once. `App::start` leaves VK and MAX in `App::pages`, `update_pages` hands them over. The data goes DevTools event → `web::arrived` → `Chats::vk` or `Chats::max` → snapshot. Waiting chats are saved encrypted in `vk-chats.txt` and `max-chats.txt`, the sign-in stays with the engine in `%LOCALAPPDATA%\Kotik\web`.
 
 The cat starts a second process of the same exe, `--guard <pid>`, which only waits for its end (about 1.4 MB private, 0.1 MB in RAM). An exit code of 0xC… is a crash: the guard adds it to `crashes.txt` and starts the cat again, up to three crashes in ten minutes. After a deliberate close (menu, Alt+F4, end of the Windows session: `closing.txt`) it never does. The reason itself is written to `crash.txt` by the dying process, from a vectored handler or the panic hook.
+
+An update: the button under the cat → `update::fetch` (size and SHA-256 from the GitHub API) → `install`: `X.new.exe --check` must answer 77, then `X.exe` becomes `X.old.exe`, the new one takes its name, and `X.old.exe --trial <pid> <exe> <version>` waits for the end of the old cat and starts the new one. If the new cat ends or does not remove `updating.txt` (after 20 s of running) within 90 s, the old exe takes its place again and the version goes to `update-refused.txt`. Meanwhile the guard starts nobody.
 
 To read a report: check out the commit in its first line ("+" means there were uncommitted changes), build with symbols as `tools/where.py` says, and give it the numbers after `kuramych+`.
 
@@ -92,6 +96,8 @@ To read a report: check out the commit in its first line ("+" means there were u
 - A false "answered" is the worst bug: the customer is lost silently. When in doubt, keep the card. The same goes for a source that stops being watched: a password Windows cannot decrypt is kept as an empty one, so that the server refuses it and the cat says so.
 - The own window only listens. Never click, type or send anything in VK or MAX for the employee, and never read the sign-in pages.
 - The mailbox is read-only: `EXAMINE` and `BODY.PEEK` only. A test guards it.
+- A release is found by the cats at once: tag `vX.Y.Z`, asset `kuramych.exe`, not a draft or prerelease. `--check` and `--trial` must keep working in every later version, or updates end there.
+- The code is MIT, the pictures of the cat and the name are not (`LICENSE-ART.md`). A new crate goes into `THIRD-PARTY.md`.
 - Commit before the release build that goes to the owner, or the report will not name the exact code.
 - Names and texts of customers, passwords and keys never go to the log or the error report. Secrets are stored only through `secrets.rs`.
 - A refusal (wrong password, wrong key) is `Fail::slow`: retrying often may lock the account.

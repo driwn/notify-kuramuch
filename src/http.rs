@@ -1,4 +1,4 @@
-//! HTTPS POST through WinHTTP: system certificates and proxy, no extra libraries.
+//! HTTPS through WinHTTP: system certificates and proxy, no extra libraries.
 use std::{ffi::c_void, ptr::null_mut};
 use windows::{
     core::{w, Error, Result, HSTRING, PCWSTR},
@@ -34,14 +34,25 @@ pub fn encode(s: &str) -> String {
         .collect()
 }
 
+/// The body of the answer, whatever its status: errors of the servers we post to are explained there.
 pub fn post(host: &str, path: &str, form: &str) -> Result<String> {
+    let (_, body) = request("POST", host, path, form, LIMIT)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Status and body, no more than about `limit` bytes. Follows redirects, but never to plain HTTP.
+pub fn get(host: &str, path: &str, limit: usize) -> Result<(u32, Vec<u8>)> {
+    request("GET", host, path, "", limit)
+}
+
+fn request(method: &str, host: &str, path: &str, form: &str, limit: usize) -> Result<(u32, Vec<u8>)> {
     unsafe {
         let session = Handle::new(WinHttpOpen(w!("Mozilla/5.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 20_000)?;
         let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
-            w!("POST"),
+            &HSTRING::from(method),
             &HSTRING::from(path),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -50,11 +61,15 @@ pub fn post(host: &str, path: &str, form: &str) -> Result<String> {
         ))?;
         let headers: Vec<u16> = "Content-Type: application/x-www-form-urlencoded\r\n".encode_utf16().collect();
         let size = form.len() as u32;
-        WinHttpSendRequest(request.0, Some(&headers), Some(form.as_ptr().cast()), size, size, 0)?;
+        let form = (size > 0).then_some(form.as_ptr().cast());
+        WinHttpSendRequest(request.0, form.map(|_| &headers[..]), form, size, size, 0)?;
         WinHttpReceiveResponse(request.0, null_mut())?;
+        let (mut status, mut room) = (0u32, 4u32);
+        let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+        WinHttpQueryHeaders(request.0, what, PCWSTR::null(), Some((&raw mut status).cast()), &mut room, null_mut())?;
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
-        while out.len() < LIMIT {
+        while out.len() < limit {
             let mut n = 0;
             WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n)?;
             if n == 0 {
@@ -62,7 +77,7 @@ pub fn post(host: &str, path: &str, form: &str) -> Result<String> {
             }
             out.extend_from_slice(&buf[..n as usize]);
         }
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        Ok((status, out))
     }
 }
 

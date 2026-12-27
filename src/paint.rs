@@ -9,7 +9,7 @@ use crate::{
 use std::{ops::Deref, time::Instant};
 use windows::{
     core::*,
-    Win32::Graphics::DirectWrite::{DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING},
+    Win32::Graphics::DirectWrite::{DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING},
 };
 
 pub const PAPER: Rgb = 0xFFFDF8;
@@ -17,6 +17,7 @@ pub const EDGE: Rgb = 0xD9D2C7;
 pub const INK: Rgb = 0x2B2624;
 pub const GREY: Rgb = 0x8A817A;
 pub const WARN: Rgb = 0xFFE9B8;
+const CALL: Rgb = 0xC2601A;
 
 /// The picture of the cat's window.
 pub struct Painter {
@@ -25,6 +26,7 @@ pub struct Painter {
     body: Font,
     small: Font,
     right: Font,
+    button: Font,
 }
 
 impl Deref for Painter {
@@ -47,12 +49,14 @@ fn source_color(s: Source) -> Rgb {
 impl Painter {
     pub fn new(scale: f32) -> Result<Self> {
         let canvas = Canvas::new(WIDTH, HEIGHT, scale)?;
-        let (small, right) = (canvas.font(false, 11.5, true)?, canvas.font(false, 11.5, false)?);
+        let (small, right, button) = (canvas.font(false, 11.5, true)?, canvas.font(false, 11.5, false)?, canvas.font(true, 12.0, false)?);
         unsafe {
             small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            button.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            button.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         }
-        Ok(Self { title: canvas.font(true, 14.0, false)?, body: canvas.font(false, 13.0, true)?, small, right, canvas })
+        Ok(Self { title: canvas.font(true, 14.0, false)?, body: canvas.font(false, 13.0, true)?, small, right, button, canvas })
     }
 
     /// Draws the stage. With `cat_only` the rows are left as they are: that is most frames.
@@ -85,6 +89,10 @@ impl Painter {
             }
         }
         self.alpha.set(1.0);
+        if let Some(label) = &s.button {
+            self.panel(&BUTTON, 9.0, CALL, PAPER, 1.0)?;
+            self.text(label, &self.button, Rect { y: BUTTON.y - 1.0, ..BUTTON }, 0xFFFFFF)?;
+        }
         Ok(())
     }
 
@@ -238,6 +246,10 @@ mod tests {
         for note in all {
             let (w, h) = p.measure(&note, &p.small, place.w - 28.0).unwrap();
             assert!(w <= place.w - 28.0 && h <= place.h, "{note}: {w} x {h}");
+        }
+        for label in crate::Offer::labels() {
+            let (w, h) = p.measure(&label, &p.button, 1000.0).unwrap();
+            assert!(w <= BUTTON.w - 8.0 && h <= BUTTON.h, "{label}: {w} x {h}");
         }
         let both = yellow_card(["нужно войти в VK. Нажмите сюда".to_owned()].iter(), true).unwrap();
         assert_eq!(both.matches("ажмите сюда").count(), 1, "one place to click: {both}");

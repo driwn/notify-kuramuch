@@ -26,13 +26,14 @@ mod stage;
 mod telegram;
 mod text;
 mod tray;
+mod update;
 mod web;
 mod wire;
 mod wizard;
 mod worker;
 
 use inbox::{Inbox, Key, Pose, Source};
-use layout::{carried, clamp_corner, fitting, Hit, CAT_H, CAT_W, SIZES};
+use layout::{carried, clamp_corner, fitting, lifted, Hit, CAT_H, CAT_W, ROWS, SIZES};
 use paint::Painter;
 use settings::{log, Settings};
 use stage::Stage;
@@ -63,6 +64,9 @@ const HAPPY: Duration = Duration::from_secs(4);
 const ANSWER: Duration = Duration::from_secs(20);
 /// Right after the cards have moved by themselves a click may hit not what the person was aiming at.
 const SETTLE: Duration = Duration::from_millis(500);
+/// How often GitHub is asked for a new version, and how soon after the start.
+const ASK_EVERY: Duration = Duration::from_secs(3600);
+const FIRST_ASK: Duration = Duration::from_secs(15);
 /// Memory is written to the log every time it has grown by so many MB.
 const GROWN: i64 = 4;
 /// Without smooth motion everything arrives in one step.
@@ -90,9 +94,38 @@ enum Click {
     CopyReport,
 }
 
+/// The button under the cat.
+enum Offer {
+    /// No button: this version is the latest, as far as he knows.
+    Nothing,
+    Update(update::Release),
+    Busy,
+    /// It did not work, the person can take the file from the site.
+    ByHand,
+}
+
+impl Offer {
+    fn label(&self) -> Option<String> {
+        match self {
+            Offer::Nothing => None,
+            Offer::Update(r) => Some(format!("Обновить до {}", r.name())),
+            Offer::Busy => Some("Обновляюсь…".into()),
+            Offer::ByHand => Some("Скачать самому".into()),
+        }
+    }
+
+    #[cfg(test)]
+    fn labels() -> Vec<String> {
+        let long = Offer::Update(update::Release::sample([10, 10, 10]));
+        [long, Offer::Busy, Offer::ByHand].iter().filter_map(Offer::label).collect()
+    }
+}
+
 /// What the setup window wants to know.
 #[derive(Default)]
 struct News {
+    /// The new version is in place, this one has to end.
+    leave: bool,
     /// Accounts that have been signed in to.
     joined: Vec<Source>,
     /// Sources that have become visible or invisible.
@@ -116,6 +149,12 @@ struct App {
     pages: Vec<(Source, bool)>,
     events_in: Sender<(u32, Source, Event)>,
     events: Receiver<(u32, Source, Event)>,
+    offer: Offer,
+    steps_in: Sender<update::Step>,
+    steps: Receiver<update::Step>,
+    ask_at: Instant,
+    /// He has run long enough to be sure that this version works here.
+    settled: bool,
     dismissed: String,
     happy_until: Option<Instant>,
     /// When messages last moved the cards.
@@ -146,6 +185,7 @@ impl App {
     /// Drawn and in his place, but not watching anything yet.
     fn new(hwnd: HWND, settings: Settings) -> Result<Self> {
         let (events_in, events) = channel();
+        let (steps_in, steps) = channel();
         let now = Instant::now();
         let mut app = App {
             hwnd,
@@ -161,6 +201,11 @@ impl App {
             pages: Vec::new(),
             events_in,
             events,
+            offer: Offer::Nothing,
+            steps_in,
+            steps,
+            ask_at: now + FIRST_ASK,
+            settled: false,
             dismissed: settings::load_dismissed(),
             happy_until: None,
             shifted: None,
@@ -175,6 +220,9 @@ impl App {
             taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         };
         app.inbox.load_dismissed(&app.dismissed);
+        if update::came_back() {
+            app.answer = Some(("Новая версия здесь не заработала.\nЯ вернул старую, всё как прежде.", Instant::now() + ANSWER * 3));
+        }
         app.resize();
         app.tick();
         app.place(app.corner);
@@ -255,7 +303,53 @@ impl App {
             self.shifted = Some(Instant::now());
         }
         self.ring();
+        while let Ok(step) = self.steps.try_recv() {
+            match step {
+                update::Step::Checked(_) if matches!(self.offer, Offer::Busy) => {}
+                update::Step::Checked(found) => self.offer = found.map_or(Offer::Nothing, Offer::Update),
+                update::Step::Ready => news.leave = true,
+                update::Step::Failed(why) => {
+                    log(&format!("update: {why}"));
+                    self.offer = Offer::ByHand;
+                }
+            }
+        }
         news
+    }
+
+    /// Does something slow for the update in the background, the answer comes with `WM_EVENT`.
+    fn aside(&self, work: impl FnOnce() -> Option<update::Step> + Send + 'static) {
+        let (out, window) = (self.steps_in.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            if let Some(step) = work() {
+                if out.send(step).is_ok() {
+                    let _ = unsafe { PostMessageW(HWND(window as *mut c_void), WM_EVENT, WPARAM(0), LPARAM(0)) };
+                }
+            }
+        });
+    }
+
+    fn ask_for_updates(&self) {
+        // Without the internet nothing changes on the screen: the messages matter, not this.
+        self.aside(|| update::check().map_err(|e| log(&format!("update check: {e}"))).ok().map(update::Step::Checked));
+    }
+
+    fn update(&mut self) -> Option<Click> {
+        match std::mem::replace(&mut self.offer, Offer::Busy) {
+            Offer::Update(release) => {
+                log(&format!("updating to {}", release.name()));
+                self.aside(move || Some(update::fetch(&release).map_or_else(update::Step::Failed, |_| update::Step::Ready)));
+                None
+            }
+            Offer::ByHand => {
+                self.offer = Offer::ByHand;
+                Some(Click::Open(update::PAGE.into(), None))
+            }
+            other => {
+                self.offer = other;
+                None
+            }
+        }
     }
 
     fn after_change(&mut self, had_cards: bool) {
@@ -302,8 +396,13 @@ impl App {
         let dt = if self.settings.smooth { dt.min(0.25) } else { STEP };
         self.stage.advance(dt, &self.inbox.cards, note.as_deref(), pose);
 
+        let button = self.offer.label();
+        let button_changed = button != self.stage.button;
+        self.stage.button = button;
+
         // Minutes on the cards change by themselves, so they are redrawn from time to time.
         let full = self.stage.rows_moving
+            || button_changed
             || !self.settings.smooth
             || self.last_full.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
         if full {
@@ -323,6 +422,14 @@ impl App {
 
     fn every_second(&mut self, now: Instant) {
         self.ring();
+        if !self.settled && crash::age().is_some_and(|age| age >= update::SETTLED) {
+            self.settled = true;
+            update::settled();
+        }
+        if now >= self.ask_at {
+            self.ask_at = now + ASK_EVERY;
+            self.ask_for_updates();
+        }
         // The report may also have been copied in the setup window.
         self.crashed = self.crashed && crash::unseen();
         self.answer.take_if(|(_, until)| now >= *until);
@@ -341,7 +448,8 @@ impl App {
     /// Hands the picture to Windows; only the changed part when just the cat has moved.
     fn show(&self, cat_only: bool) -> Result<()> {
         let size = SIZE { cx: self.painter.size.0, cy: self.painter.size.1 };
-        let pos = POINT { x: self.corner.0 - size.cx, y: self.corner.1 - size.cy };
+        let (right, bottom) = self.stand();
+        let pos = POINT { x: right - size.cx, y: bottom - (ROWS * self.painter.scale).round() as i32 };
         let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
         let from = POINT::default();
         let (r, k) = (self.stage.cat_area(), self.painter.scale);
@@ -365,6 +473,14 @@ impl App {
         unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info).ok() }
     }
 
+    /// The bottom right corner of the cat on the screen.
+    fn stand(&self) -> (i32, i32) {
+        match self.stage.button {
+            Some(_) => (self.corner.0, lifted(self.corner.1, work_area(self.corner), self.painter.scale)),
+            None => self.corner,
+        }
+    }
+
     fn hit(&self, lp: LPARAM) -> Hit {
         let x = (lp.0 & 0xFFFF) as i16 as f32 / self.painter.scale;
         let y = (lp.0 >> 16 & 0xFFFF) as i16 as f32 / self.painter.scale;
@@ -384,7 +500,7 @@ impl App {
             hit = Hit::Nothing;
         }
         let cursor = cursor();
-        self.press = Some(Press { hit, key: self.key(hit), cursor, corner: self.corner, moved: false, last: cursor.0, far: 0 });
+        self.press = Some(Press { hit, key: self.key(hit), cursor, corner: self.stand(), moved: false, last: cursor.0, far: 0 });
         unsafe { SetCapture(self.hwnd) };
     }
 
@@ -448,6 +564,7 @@ impl App {
             hit if hit != p.hit || self.key(hit) != p.key => return None,
             Hit::Close(i) => (i, false),
             Hit::Card(i) => (i, true),
+            Hit::Update => return self.update(),
             Hit::Note if self.crashed => return self.answer.is_none().then_some(Click::CopyReport),
             // The window is where one signs in again.
             Hit::Note => return self.troubled_page().map(|s| Click::Window(s, None)),
@@ -558,12 +675,18 @@ fn scale_of_screen() -> f32 {
 
 /// The height of the screen the cat sits on, without the taskbar.
 fn room(corner: (i32, i32)) -> i32 {
+    let (top, bottom) = work_area(corner);
+    bottom - top
+}
+
+/// Top and bottom of that screen.
+fn work_area(corner: (i32, i32)) -> (i32, i32) {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
         let monitor = MonitorFromPoint(POINT { x: corner.0 - 1, y: corner.1 - 1 }, MONITOR_DEFAULTTONEAREST);
         let _ = GetMonitorInfoW(monitor, &mut info);
     }
-    info.rcWork.bottom - info.rcWork.top
+    (info.rcWork.top, info.rcWork.bottom)
 }
 
 /// The largest size the screen has room for.
@@ -624,7 +747,7 @@ fn menu(hwnd: HWND) -> Result<()> {
     let (x, y) = cursor();
     let chosen = unsafe {
         let m = CreatePopupMenu()?;
-        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("Мистер Курамыч"))?;
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &HSTRING::from(concat!("Мистер Курамыч ", env!("CARGO_PKG_VERSION"))))?;
         AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
         if vk {
             AppendMenuW(m, MF_STRING, VK, w!("Открыть личку VK"))?;
@@ -702,6 +825,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             if let Some(news) = with_app(App::take_events) {
                 news.joined.into_iter().for_each(wizard::joined);
                 news.notes.into_iter().for_each(|(source, note)| wizard::note(source, note));
+                if news.leave {
+                    close();
+                }
             }
         }
         WM_TRAY => match lp.0 as u32 & 0xFFFF {
@@ -845,7 +971,13 @@ fn main() {
     if arg(0) == "--guard" {
         return crash::guard(arg(1).parse().unwrap_or(0));
     }
+    if arg(0) == "--trial" {
+        return update::trial(arg(1).parse().unwrap_or(0), arg(2).as_ref(), arg(3));
+    }
     crash::listen();
+    if arg(0) == "--check" {
+        std::process::exit(if update::probe() { update::SOUND } else { 1 });
+    }
     let result = match arg(0) {
         // Run with administrator rights by the settings window.
         "--restore" => ok(notices::free_browsers()),
@@ -857,7 +989,10 @@ fn main() {
         "--render-setup" => render::setup(arg(1), arg(2).parse().unwrap_or(1.0)),
         _ => run().inspect_err(|e| {
             log(&format!("not started: {e}"));
-            report::offer("Я не смог запуститься.");
+            // Nobody has to answer for a new version on trial: the old one comes back by itself.
+            if !update::on_trial() {
+                report::offer("Я не смог запуститься.");
+            }
         }),
     };
     if let Err(e) = result {
@@ -884,13 +1019,16 @@ mod tests {
     fn window(a: &App) -> (i32, i32, i32, i32) {
         let mut r = RECT::default();
         unsafe { GetWindowRect(a.hwnd, &mut r) }.unwrap();
-        (r.right - r.left, r.bottom - r.top, r.right, r.bottom)
+        // The feet of the cat, the room for the button is below them.
+        (r.right - r.left, r.bottom - r.top, r.right, r.top + (ROWS * a.painter.scale).round() as i32)
     }
 
     /// Where the mouse is inside of the window, as messages tell it.
     fn point(a: &App) -> LPARAM {
         let ((x, y), (w, h, right, bottom)) = (MOUSE.get(), window(a));
-        LPARAM(((y - bottom + h) << 16 | (x - right + w) & 0xFFFF) as isize)
+        let top = bottom - (ROWS * a.painter.scale).round() as i32;
+        assert!(h > bottom - top);
+        LPARAM(((y - top) << 16 | (x - right + w) & 0xFFFF) as isize)
     }
 
     fn go(a: &mut App, x: i32, y: i32) {
@@ -937,7 +1075,38 @@ mod tests {
             let (now, k) = (window(&a), fitting(size, scale_of_screen(), room(a.corner)) as f32 / 100.0);
             assert_eq!((now.2, now.3), (l + 700, t + 700));
             assert!((now.0 as f32 - usual.0 as f32 * k).abs() <= 1.0 && (now.1 as f32 - usual.1 as f32 * k).abs() <= 1.5, "{size}: {now:?}");
-            assert!(now.1 <= room(a.corner).max(usual.1), "all rows fit the screen");
+            assert!(now.1 as f32 - 33.0 * a.painter.scale <= (room(a.corner) as f32).max(ROWS), "all rows fit the screen");
         }
+    }
+
+    #[test]
+    fn the_button_appears_under_him_and_goes() {
+        let (l, ..) = desktop();
+        let low = work_area((l + 700, 100)).1;
+        let mut a = cat(100, (l + 700, low - 2));
+        let usual = window(&a);
+        a.offer = Offer::Update(update::Release::sample([99, 0, 0]));
+        a.tick();
+        let up = window(&a);
+        assert!(up.3 + (32.0 * a.painter.scale) as i32 <= low && up.3 < usual.3, "{up:?} above {low}");
+        MOUSE.set((up.2 - 60, up.3 + 15));
+        a.press(point(&a));
+        assert!(a.press.as_ref().is_some_and(|p| p.hit == Hit::Update));
+        a.press = None;
+        a.offer = Offer::ByHand;
+        assert!(matches!(a.update(), Some(Click::Open(page, None)) if page == update::PAGE));
+        a.offer = Offer::Busy;
+        assert!(a.update().is_none() && matches!(a.offer, Offer::Busy), "a second click changes nothing");
+        a.steps_in.send(update::Step::Checked(None)).unwrap();
+        a.take_events();
+        assert!(matches!(a.offer, Offer::Busy), "an answer that comes too late");
+        a.steps_in.send(update::Step::Failed("test".into())).unwrap();
+        assert!(!a.take_events().leave && matches!(a.offer, Offer::ByHand));
+        a.steps_in.send(update::Step::Checked(None)).unwrap();
+        a.take_events();
+        a.tick();
+        assert_eq!((window(&a), a.corner), (usual, (l + 700, low - 2)), "he sits down again");
+        a.steps_in.send(update::Step::Ready).unwrap();
+        assert!(a.take_events().leave);
     }
 }
